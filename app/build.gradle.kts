@@ -1,0 +1,188 @@
+import java.security.MessageDigest
+
+plugins {
+  alias(libs.plugins.android.application)
+  alias(libs.plugins.kotlin.compose)
+  alias(libs.plugins.google.devtools.ksp)
+  alias(libs.plugins.secrets)
+}
+
+android {
+  namespace = "com.filmsammlung.chvklm"
+  compileSdk { version = release(36) { minorApiLevel = 1 } }
+
+  defaultConfig {
+    applicationId = "com.filmsammlung.chvklm"
+    minSdk = 24
+    targetSdk = 36
+    versionCode = 1
+    versionName = "1.0"
+
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  // Do not remove or modify these signingConfigs. They are necessary for building, installing,
+  // and updating Android apps in AI Studio.
+  signingConfigs {
+    create("release") {
+      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+      storeFile = file(keystorePath)
+      storePassword = System.getenv("STORE_PASSWORD")
+      keyAlias = "upload"
+      keyPassword = System.getenv("KEY_PASSWORD")
+    }
+    create("debugConfig") {
+      storeFile = file("${rootDir}/debug.keystore")
+      storePassword = "android"
+      keyAlias = "androiddebugkey"
+      keyPassword = "android"
+    }
+  }
+
+  buildTypes {
+    release {
+      isCrunchPngs = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
+      // AI Studio.
+      signingConfig = signingConfigs.getByName("release")
+    }
+    debug {
+      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
+      // AI Studio.
+      signingConfig = signingConfigs.getByName("debugConfig")
+    }
+  }
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+  }
+  buildFeatures {
+    compose = true
+    buildConfig = true
+  }
+  testOptions { unitTests { isIncludeAndroidResources = true } }
+  dependenciesInfo {
+    includeInApk = false
+    includeInBundle = true
+  }
+  sourceSets {
+    getByName("main") {
+      // Serve offline WebView assets deterministically from canonical root web files
+      // (generated into app/build/generated/webAssets by syncWebAssets).
+      assets.directories.clear()
+      assets.directories.add(layout.buildDirectory.dir("generated/webAssets").get().asFile.absolutePath)
+    }
+  }
+}
+
+val expectedWasmSize = 958792L
+val expectedWasmSha256 = "98354cd653ca45dd875673c34ab4b0e995672f3eda758d6ab79a1ed8b77811f1"
+val generatedWebAssetsDir = layout.buildDirectory.dir("generated/webAssets")
+val canonicalWasmFile = rootProject.layout.projectDirectory.file("js/vendor/zxing_reader.wasm").asFile
+val canonicalWebRoot = rootProject.layout.projectDirectory.asFile
+
+val syncWebAssets by tasks.registering(Sync::class) {
+  group = "build"
+  description = "Stages canonical root App PWA web files into app/build/generated/webAssets and verifies zxing_reader.wasm."
+
+  from(canonicalWebRoot) {
+    include(
+      "filmsammlung.html",
+      "manifest.webmanifest",
+      "sw.js",
+      "css/**",
+      "js/**",
+      "icons/**"
+    )
+  }
+  into(generatedWebAssetsDir)
+
+  val wasmFile = canonicalWasmFile
+  val wasmExpectedSize = expectedWasmSize
+  val wasmExpectedSha = expectedWasmSha256
+  doFirst {
+    require(wasmFile.isFile) { "Missing canonical WASM file: ${wasmFile.absolutePath}" }
+    val actualSize = wasmFile.length()
+    require(actualSize == wasmExpectedSize) {
+      "zxing_reader.wasm size mismatch: $actualSize != $wasmExpectedSize"
+    }
+    val digest = MessageDigest.getInstance("SHA-256")
+    wasmFile.inputStream().use { input ->
+      val buf = ByteArray(8192)
+      while (true) {
+        val read = input.read(buf)
+        if (read <= 0) break
+        digest.update(buf, 0, read)
+      }
+    }
+    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+    require(actualSha == wasmExpectedSha) {
+      "zxing_reader.wasm SHA-256 mismatch: $actualSha != $wasmExpectedSha"
+    }
+  }
+}
+
+tasks.named("preBuild") {
+  dependsOn(syncWebAssets)
+}
+
+// Configure the Secrets Gradle Plugin to use .env and .env.example files
+// to match the convention used in Web projects.
+secrets {
+  propertiesFileName = ".env"
+  defaultPropertiesFileName = ".env.example"
+}
+
+// Some unused dependencies are commented out below instead of being removed.
+// This makes it easy to add them back in the future if needed.
+dependencies {
+  implementation(platform(libs.androidx.compose.bom))
+  // implementation(libs.accompanist.permissions)
+  implementation(libs.androidx.activity.compose)
+  // implementation(libs.androidx.camera.camera2)
+  // implementation(libs.androidx.camera.core)
+  // implementation(libs.androidx.camera.lifecycle)
+  // implementation(libs.androidx.camera.view)
+  implementation(libs.androidx.compose.material.icons.core)
+  implementation(libs.androidx.compose.material.icons.extended)
+  implementation(libs.androidx.compose.material3)
+  implementation(libs.androidx.compose.ui)
+  implementation(libs.androidx.compose.ui.graphics)
+  implementation(libs.androidx.compose.ui.tooling.preview)
+  implementation(libs.androidx.core.ktx)
+  // implementation(libs.androidx.datastore.preferences)
+  implementation(libs.androidx.lifecycle.runtime.compose)
+  implementation(libs.androidx.lifecycle.runtime.ktx)
+  implementation(libs.androidx.lifecycle.viewmodel.compose)
+  // implementation(libs.androidx.navigation.compose)
+  // implementation(libs.androidx.room.ktx)
+  // implementation(libs.androidx.room.runtime)
+  // implementation(libs.coil.compose)
+  // implementation(libs.converter.moshi)
+  implementation(libs.kotlinx.coroutines.android)
+  implementation(libs.kotlinx.coroutines.core)
+  // implementation(libs.logging.interceptor)
+  // implementation(libs.moshi.kotlin)
+  // implementation(libs.okhttp)
+  implementation(libs.play.services.code.scanner)
+  // implementation(libs.play.services.location)
+  // implementation(libs.retrofit)
+  testImplementation(libs.androidx.compose.ui.test.junit4)
+  testImplementation(libs.androidx.core)
+  testImplementation(libs.androidx.junit)
+  testImplementation(libs.junit)
+  testImplementation(libs.kotlinx.coroutines.test)
+  testImplementation(libs.robolectric)
+  androidTestImplementation(platform(libs.androidx.compose.bom))
+  androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+  androidTestImplementation(libs.androidx.espresso.core)
+  androidTestImplementation(libs.androidx.junit)
+  androidTestImplementation(libs.androidx.runner)
+  debugImplementation(libs.androidx.compose.ui.test.manifest)
+  debugImplementation(libs.androidx.compose.ui.tooling)
+  // "ksp"(libs.androidx.room.compiler)
+  // "ksp"(libs.moshi.kotlin.codegen)
+}
