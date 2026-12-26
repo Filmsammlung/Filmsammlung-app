@@ -573,9 +573,11 @@ class TriggerCheckForegroundService : Service() {
         if (all.isEmpty()) return null
         val isTv = mediaType == "tv"
         val matchingType = all.filter { item ->
-            val typeStr = when (val t = item.opt("itemType")) {
-                is String -> t
-                is JSONObject -> t.optString("name", "")
+            val rawType: Any? = item.opt("itemType")
+            val typeStr = when (rawType) {
+                is String -> rawType
+                is JSONObject -> rawType.optString("name", "")
+                null -> ""
                 else -> ""
             }.lowercase(Locale.US)
             if (isTv) {

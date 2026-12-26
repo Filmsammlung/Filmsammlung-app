@@ -553,7 +553,6 @@ fun FilmsammlungWebViewScreen(
         settings.apply {
           javaScriptEnabled = true
           domStorageEnabled = true
-          databaseEnabled = true
           useWideViewPort = true
           loadWithOverviewMode = false
           allowFileAccess = false

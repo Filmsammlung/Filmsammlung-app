@@ -1,0 +1,44 @@
+# Gradle & Android build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+app/build/generated/webAssets/
+*.apk
+*.aab
+*.idsig
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE files
+*.iml
+/.idea/
+.DS_Store
+
+# Local environment & signing credentials (never commit)
+local.properties
+.env
+.env.*
+*.jks
+*.keystore
+debug.keystore*
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Node / desktop packaging artifacts
+node_modules/
+npm-debug.log*
+desktop/*/node_modules/
+desktop/*/dist/
+desktop/*/web-dist/
+desktop/*/target/
+desktop/*/AppDir/
+desktop/*/squashfs-root/
+*.exe
+*.msi
+*.AppImage
+*.asar
+

@@ -1,0 +1,58 @@
+{
+  "name": "filmsammlung-desktop-linux",
+  "version": "1.0.0",
+  "description": "Filmsammlung offline-first Linux AppImage wrapper (com.filmsammlung.chvklm)",
+  "main": "main.js",
+  "private": true,
+  "license": "MIT",
+  "author": "Filmsammlung",
+  "scripts": {
+    "stage": "node stage-web.mjs",
+    "stage:check": "node stage-web.mjs --check",
+    "start": "npm run stage && electron .",
+    "build": "npm run stage && electron-builder --linux AppImage --x64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.filmsammlung.chvklm",
+    "productName": "Filmsammlung",
+    "executableName": "filmsammlung",
+    "copyright": "Filmsammlung (MIT)",
+    "asar": true,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "web-dist/**/*"
+    ],
+    "linux": {
+      "icon": "web-dist/icons/icon-512.png",
+      "category": "AudioVideo;Video;Utility;",
+      "synopsis": "Manage films and series, FSK ratings, and trigger warnings offline",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "desktop": {
+        "entry": {
+          "Name": "Filmsammlung",
+          "Comment": "Filmsammlung - FSK-Kategorisierer",
+          "Categories": "AudioVideo;Video;Utility;",
+          "StartupWMClass": "filmsammlung"
+        }
+      }
+    },
+    "appImage": {
+      "artifactName": "Filmsammlung-x86_64.AppImage"
+    }
+  }
+}

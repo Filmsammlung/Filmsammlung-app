@@ -1,0 +1,109 @@
+name: Build and Publish Linux AppImage
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-appimage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+
+      - name: Verify app parity, desktop scripts & WASM integrity
+        run: |
+          set -euo pipefail
+          node .github/scripts/verify-app-parity.mjs
+          node --check desktop/linux/stage-web.mjs
+          node --check desktop/linux/main.js
+          node --check desktop/linux/preload.js
+          node desktop/linux/stage-web.mjs --check
+
+      - name: Resolve semantic desktop version
+        id: version
+        run: |
+          set -euo pipefail
+          RAW_VER=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+          fi
+          SEMVER="$(node -e '
+            const raw = (process.argv[1] || "1.0.0").trim();
+            const m = raw.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+            if (!m) { console.log("1.0.0"); process.exit(0); }
+            console.log(`${m[1]}.${m[2] ?? "0"}.${m[3] ?? "0"}`);
+          ' "$RAW_VER")"
+          echo "desktop_version=$SEMVER" >> "$GITHUB_OUTPUT"
+          echo "Using desktop version: $SEMVER (raw: ${RAW_VER:-none})"
+
+      - name: Install Linux desktop dependencies
+        working-directory: desktop/linux
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+
+      - name: Stage PWA assets and build x86_64 AppImage
+        working-directory: desktop/linux
+        env:
+          DESKTOP_VERSION: ${{ steps.version.outputs.desktop_version }}
+        run: |
+          set -euo pipefail
+          npm run stage
+          npx electron-builder --linux AppImage --x64 --publish never "-c.extraMetadata.version=${DESKTOP_VERSION}"
+
+      - name: Verify AppImage payload and offline WASM integrity
+        working-directory: desktop/linux
+        run: |
+          set -euo pipefail
+          APPIMAGE_PATH="dist/Filmsammlung-x86_64.AppImage"
+          test -s "$APPIMAGE_PATH"
+          chmod +x "$APPIMAGE_PATH"
+          MAGIC="$(head -c 4 "$APPIMAGE_PATH" | od -An -tx1 | tr -d ' \n')"
+          test "$MAGIC" = "7f454c46"
+          WASM_SHA="$(sha256sum web-dist/js/vendor/zxing_reader.wasm | awk '{print $1}')"
+          test "$WASM_SHA" = "98354cd653ca45dd875673c34ab4b0e995672f3eda758d6ab79a1ed8b77811f1"
+          ./dist/Filmsammlung-x86_64.AppImage --appimage-extract >/dev/null
+          test -s squashfs-root/resources/app.asar
+          rm -rf squashfs-root
+          cp "$APPIMAGE_PATH" "../../Filmsammlung-x86_64.AppImage"
+          ls -lh "../../Filmsammlung-x86_64.AppImage"
+
+      - name: Upload Linux AppImage Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Filmsammlung-linux-appimage
+          path: Filmsammlung-x86_64.AppImage
+
+      - name: Publish Linux AppImage to GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG="latest"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Filmsammlung-x86_64.AppImage --clobber
+          else
+            gh release create "$TAG" Filmsammlung-x86_64.AppImage --title "Filmsammlung ($TAG)" --notes "Automated Filmsammlung build"
+          fi

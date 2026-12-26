@@ -1,0 +1,118 @@
+name: Build and Publish Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+
+      - name: Verify app parity, desktop scripts & WASM integrity
+        run: |
+          set -euo pipefail
+          node .github/scripts/verify-app-parity.mjs
+          node --check desktop/windows/stage-web.mjs
+          node --check desktop/windows/main.js
+          node --check desktop/windows/preload.js
+          node desktop/windows/stage-web.mjs --check
+
+      - name: Resolve semantic desktop version
+        id: version
+        run: |
+          set -euo pipefail
+          RAW_VER=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+          fi
+          SEMVER="$(node -e '
+            const raw = (process.argv[1] || "1.0.0").trim();
+            const m = raw.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+            if (!m) { console.log("1.0.0"); process.exit(0); }
+            console.log(`${m[1]}.${m[2] ?? "0"}.${m[3] ?? "0"}`);
+          ' "$RAW_VER")"
+          echo "desktop_version=$SEMVER" >> "$GITHUB_OUTPUT"
+          echo "Using desktop version: $SEMVER (raw: ${RAW_VER:-none})"
+
+      - name: Install Windows desktop dependencies
+        working-directory: desktop/windows
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+
+      - name: Stage PWA assets and build portable Windows EXE
+        working-directory: desktop/windows
+        env:
+          WINDOWS_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+          DESKTOP_VERSION: ${{ steps.version.outputs.desktop_version }}
+        run: |
+          set -euo pipefail
+          npm run stage
+          if [ -n "${WINDOWS_CSC_LINK:-}" ] && [ -n "${WINDOWS_CSC_KEY_PASSWORD:-}" ]; then
+            echo "Optional Authenticode signing secret detected; enabling CSC signing."
+            export CSC_LINK="$WINDOWS_CSC_LINK"
+            export CSC_KEY_PASSWORD="$WINDOWS_CSC_KEY_PASSWORD"
+          else
+            echo "No WINDOWS_CSC_LINK secret configured; building unsigned Filmsammlung-Portable.exe."
+            unset CSC_LINK CSC_KEY_PASSWORD WIN_CSC_LINK WIN_CSC_KEY_PASSWORD || true
+          fi
+          npx electron-builder --win portable --x64 --publish never "-c.extraMetadata.version=${DESKTOP_VERSION}"
+
+      - name: Verify Windows EXE and staged WASM integrity
+        working-directory: desktop/windows
+        run: |
+          set -euo pipefail
+          EXE_PATH="dist/Filmsammlung-Portable.exe"
+          test -s "$EXE_PATH"
+          MAGIC="$(node -e "const fs=require('fs'); const b=fs.readFileSync(process.argv[1]); process.stdout.write(b.subarray(0,2).toString('hex'));" "$EXE_PATH")"
+          test "$MAGIC" = "4d5a"
+          WASM_SHA="$(sha256sum web-dist/js/vendor/zxing_reader.wasm | awk '{print $1}')"
+          test "$WASM_SHA" = "98354cd653ca45dd875673c34ab4b0e995672f3eda758d6ab79a1ed8b77811f1"
+          cp "$EXE_PATH" "../../Filmsammlung-Portable.exe"
+          ls -lh "../../Filmsammlung-Portable.exe"
+
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Filmsammlung-windows-exe
+          path: Filmsammlung-Portable.exe
+
+      - name: Publish Windows EXE to GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG="latest"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Filmsammlung-Portable.exe --clobber
+          else
+            gh release create "$TAG" Filmsammlung-Portable.exe --title "Filmsammlung ($TAG)" --notes "Automated Filmsammlung build"
+          fi
