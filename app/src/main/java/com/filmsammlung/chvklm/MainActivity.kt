@@ -421,29 +421,114 @@ fun FilmsammlungWebViewScreen(
   var customFullscreenView by remember { mutableStateOf<View?>(null) }
   var customFullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
   var savedRequestedOrientation by remember { mutableStateOf<Int?>(null) }
+  val fullscreenContainerHolder = remember { object { var view: FrameLayout? = null } }
   val callbackHolder = remember { object { var pending: ValueCallback<Array<Uri>>? = null } }
 
+  fun runOnMainThread(action: () -> Unit) {
+    if (android.os.Looper.myLooper() == context.mainLooper) {
+      action()
+    } else {
+      android.os.Handler(context.mainLooper).post(action)
+    }
+  }
+
+  fun attachToFullscreenContainer(view: View, container: ViewGroup) {
+    val isManagedContainer = container === fullscreenContainerHolder.view
+    if (view.parent !== container) {
+      (view.parent as? ViewGroup)?.removeView(view)
+      if (isManagedContainer) {
+        container.removeAllViews()
+      }
+      container.addView(
+        view,
+        FrameLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT
+        )
+      )
+    }
+    if (isManagedContainer) {
+      container.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+      container.isClickable = true
+      container.isFocusable = true
+      container.visibility = View.VISIBLE
+      container.bringToFront()
+      container.requestLayout()
+    }
+  }
+
+  fun enterCustomFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?) {
+    runOnMainThread {
+      if (view == null) {
+        runCatching { callback?.onCustomViewHidden() }
+        return@runOnMainThread
+      }
+      val container = fullscreenContainerHolder.view ?: (activity?.window?.decorView as? ViewGroup)
+      if (customFullscreenView === view) {
+        if (container != null) {
+          attachToFullscreenContainer(view, container)
+        }
+        return@runOnMainThread
+      }
+      if (customFullscreenView != null) {
+        runCatching { callback?.onCustomViewHidden() }
+        return@runOnMainThread
+      }
+
+      savedRequestedOrientation = activity?.requestedOrientation
+      customFullscreenView = view
+      customFullscreenCallback = callback
+      onFullscreenChanged(true)
+
+      if (container != null) {
+        attachToFullscreenContainer(view, container)
+      }
+
+      activity?.window?.let { window ->
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+      }
+      runCatching {
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+      }
+    }
+  }
+
   fun exitCustomFullscreen(notifyCallback: Boolean = true) {
-    val activeView = customFullscreenView
-    val activeCallback = customFullscreenCallback
-    if (activeView == null && activeCallback == null) return
+    runOnMainThread {
+      val activeView = customFullscreenView
+      val activeCallback = customFullscreenCallback
+      val container = fullscreenContainerHolder.view
+      if (activeView == null && activeCallback == null && (container == null || container.childCount == 0)) {
+        return@runOnMainThread
+      }
 
-    (activeView?.parent as? ViewGroup)?.removeView(activeView)
-    customFullscreenView = null
-    customFullscreenCallback = null
+      (activeView?.parent as? ViewGroup)?.removeView(activeView)
+      container?.apply {
+        removeAllViews()
+        isClickable = false
+        isFocusable = false
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        visibility = View.GONE
+      }
+      customFullscreenView = null
+      customFullscreenCallback = null
 
-    activity?.window?.let { window ->
-      val controller = WindowInsetsControllerCompat(window, window.decorView)
-      controller.show(WindowInsetsCompat.Type.systemBars())
-    }
-    savedRequestedOrientation?.let { orig ->
-      runCatching { activity?.requestedOrientation = orig }
-    }
-    savedRequestedOrientation = null
-    onFullscreenChanged(false)
+      activity?.window?.let { window ->
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.show(WindowInsetsCompat.Type.systemBars())
+      }
+      savedRequestedOrientation?.let { orig ->
+        runCatching { activity?.requestedOrientation = orig }
+      }
+      savedRequestedOrientation = null
+      onFullscreenChanged(false)
 
-    if (notifyCallback) {
-      runCatching { activeCallback?.onCustomViewHidden() }
+      if (notifyCallback) {
+        runCatching { activeCallback?.onCustomViewHidden() }
+      }
     }
   }
 
@@ -501,6 +586,8 @@ fun FilmsammlungWebViewScreen(
 
     onDispose {
       exitCustomFullscreen(notifyCallback = true)
+      fullscreenContainerHolder.view = null
+      webViewRef?.webChromeClient = null
       runCatching { context.unregisterReceiver(progressReceiver) }
       runCatching { lifecycleOwner.lifecycle.removeObserver(lifecycleObserver) }
     }
@@ -719,28 +806,7 @@ fun FilmsammlungWebViewScreen(
 
         webChromeClient = object : WebChromeClient() {
           override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-            if (view == null) {
-              callback?.onCustomViewHidden()
-              return
-            }
-            if (customFullscreenView != null) {
-              callback?.onCustomViewHidden()
-              return
-            }
-            savedRequestedOrientation = activity?.requestedOrientation
-            customFullscreenView = view
-            customFullscreenCallback = callback
-            onFullscreenChanged(true)
-
-            activity?.window?.let { window ->
-              val controller = WindowInsetsControllerCompat(window, window.decorView)
-              controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-              controller.hide(WindowInsetsCompat.Type.systemBars())
-            }
-            runCatching {
-              activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            }
+            enterCustomFullscreen(view, callback)
           }
 
           override fun onHideCustomView() {
@@ -828,34 +894,39 @@ fun FilmsammlungWebViewScreen(
     }
   )
 
-  val activeCustomView = customFullscreenView
-  if (activeCustomView != null) {
-    AndroidView(
-      modifier = Modifier.fillMaxSize().background(ComposeColor.Black),
-      factory = { ctx ->
-        FrameLayout(ctx).apply {
-          setBackgroundColor(Color.BLACK)
-          layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-          )
-        }
-      },
-      update = { container ->
-        val existingParent = activeCustomView.parent as? ViewGroup
-        if (existingParent !== container) {
-          existingParent?.removeView(activeCustomView)
-          container.removeAllViews()
-          container.addView(
-            activeCustomView,
-            FrameLayout.LayoutParams(
-              ViewGroup.LayoutParams.MATCH_PARENT,
-              ViewGroup.LayoutParams.MATCH_PARENT
-            )
-          )
-        }
+  AndroidView(
+    modifier = if (customFullscreenView != null) {
+      Modifier.fillMaxSize().background(ComposeColor.Black)
+    } else {
+      Modifier.fillMaxSize()
+    },
+    factory = { ctx ->
+      FrameLayout(ctx).apply {
+        setBackgroundColor(Color.BLACK)
+        visibility = View.GONE
+        isClickable = false
+        isFocusable = false
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        layoutParams = ViewGroup.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        fullscreenContainerHolder.view = this
       }
-    )
-  }
+    },
+    update = { container ->
+      fullscreenContainerHolder.view = container
+      val activeCustomView = customFullscreenView
+      if (activeCustomView != null) {
+        attachToFullscreenContainer(activeCustomView, container)
+      } else {
+        container.removeAllViews()
+        container.isClickable = false
+        container.isFocusable = false
+        container.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        container.visibility = View.GONE
+      }
+    }
+  )
   }
 }

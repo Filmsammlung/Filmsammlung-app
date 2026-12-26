@@ -57,6 +57,26 @@ class MainActivityE2ETest {
     return wv!!
   }
 
+  private fun waitUntilOnActivity(
+    scenario: ActivityScenario<MainActivity>,
+    timeoutMs: Long = 5_000,
+    failureMessage: String,
+    predicate: () -> Boolean
+  ) {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    val satisfied = AtomicBoolean(false)
+    while (!satisfied.get()) {
+      scenario.onActivity {
+        satisfied.set(predicate())
+      }
+      if (satisfied.get()) return
+      if (System.currentTimeMillis() >= deadline) break
+      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      Thread.sleep(50)
+    }
+    assertTrue(failureMessage, satisfied.get())
+  }
+
   @Test
   fun launchHandlesInviteDeepLinkAndVerifiesTrailerFullscreenAttributes() {
     val context = ApplicationProvider.getApplicationContext<android.content.Context>()
@@ -138,34 +158,50 @@ class MainActivityE2ETest {
 
       // Verify onShowCustomView / onHideCustomView lifecycle & cleanup
       val hiddenCalled = AtomicBoolean(false)
-      val customView = FrameLayout(context)
+      val customViewRef = AtomicReference<FrameLayout?>(null)
       val callback = WebChromeClient.CustomViewCallback {
         hiddenCalled.set(true)
       }
 
-      InstrumentationRegistry.getInstrumentation().runOnMainSync {
+      scenario.onActivity {
+        val customView = FrameLayout(webView.context)
+        customViewRef.set(customView)
         val chromeClient = webView.webChromeClient
         assertNotNull("Expected custom WebChromeClient", chromeClient)
         chromeClient?.onShowCustomView(customView, callback)
       }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
-      // Custom fullscreen view should be attached to a parent container
+      val customView = customViewRef.get()!!
+      // Custom fullscreen view should be attached to a visible parent container in the window
+      waitUntilOnActivity(
+        scenario = scenario,
+        failureMessage = "Fullscreen custom view should be attached to a visible window container after onShowCustomView"
+      ) {
+        val parentView = customView.parent as? View
+        parentView != null && customView.isAttachedToWindow && parentView.visibility == View.VISIBLE
+      }
       val attachedAfterShow = AtomicBoolean(false)
-      InstrumentationRegistry.getInstrumentation().runOnMainSync {
-        attachedAfterShow.set(customView.parent != null)
+      scenario.onActivity {
+        attachedAfterShow.set(customView.parent != null && customView.isAttachedToWindow)
       }
       assertTrue("Fullscreen custom view should be attached after onShowCustomView", attachedAfterShow.get())
 
       // Calling onHideCustomView should detach customView and invoke callback
-      InstrumentationRegistry.getInstrumentation().runOnMainSync {
+      scenario.onActivity {
         webView.webChromeClient?.onHideCustomView()
       }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
+      waitUntilOnActivity(
+        scenario = scenario,
+        failureMessage = "Fullscreen custom view must be detached after onHideCustomView"
+      ) {
+        customView.parent == null && !customView.isAttachedToWindow && hiddenCalled.get()
+      }
       val attachedAfterHide = AtomicBoolean(true)
-      InstrumentationRegistry.getInstrumentation().runOnMainSync {
-        attachedAfterHide.set(customView.parent != null)
+      scenario.onActivity {
+        attachedAfterHide.set(customView.parent != null || customView.isAttachedToWindow)
       }
       assertFalse("Fullscreen custom view must be detached after onHideCustomView", attachedAfterHide.get())
       assertTrue("CustomViewCallback.onCustomViewHidden() must be called on exit", hiddenCalled.get())

@@ -63,4 +63,47 @@ class TrailerAndFullscreenTest {
     assertTrue("MainActivity should stay alive for custom scheme invite link", !schemeController.get().isFinishing)
     schemeController.destroy()
   }
+
+  private fun findFirstWebView(root: android.view.View?): android.webkit.WebView? {
+    if (root == null) return null
+    if (root is android.webkit.WebView) return root
+    if (root is android.view.ViewGroup) {
+      for (i in 0 until root.childCount) {
+        val hit = findFirstWebView(root.getChildAt(i))
+        if (hit != null) return hit
+      }
+    }
+    return null
+  }
+
+  @Test
+  fun webChromeClientAttachesAndDetachesFullscreenCustomViewSynchronously() {
+    val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+    val activity = controller.get()
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+    val webView = findFirstWebView(activity.window.decorView)
+    org.junit.Assert.assertNotNull("Expected WebView inside MainActivity decorView", webView)
+
+    val chromeClient = webView!!.webChromeClient
+    org.junit.Assert.assertNotNull("Expected WebChromeClient configured on WebView", chromeClient)
+
+    val customView = android.widget.FrameLayout(activity)
+    var hiddenCalled = false
+    val callback = android.webkit.WebChromeClient.CustomViewCallback {
+      hiddenCalled = true
+    }
+
+    chromeClient!!.onShowCustomView(customView, callback)
+    assertTrue("Custom view must be attached immediately after onShowCustomView", customView.parent != null)
+    assertTrue("Custom view must be attached to window", customView.isAttachedToWindow)
+    val parentView = customView.parent as android.view.View
+    assertTrue("Fullscreen parent container must be visible", parentView.visibility == android.view.View.VISIBLE)
+
+    chromeClient.onHideCustomView()
+    assertFalse("Custom view must be detached after onHideCustomView", customView.parent != null)
+    assertTrue("CustomViewCallback.onCustomViewHidden() must be invoked on hide", hiddenCalled)
+
+    controller.destroy()
+  }
 }
