@@ -37,6 +37,7 @@ const REQUIRED_PATHS = [
     '.github/workflows/build-exe.yml',
     '.github/workflows/build-appimage.yml',
     'desktop/windows/package.json',
+    'desktop/windows/assets/icon.ico',
     'desktop/windows/stage-web.mjs',
     'desktop/windows/main.js',
     'desktop/windows/preload.js',
@@ -107,7 +108,7 @@ for (const file of allFiles) {
     if (forbiddenFileRe.test(rel)) {
         fail(`Forbidden sensitive, binary, or Firebase file found: ${rel}`);
     }
-    if (codeRoots.some((r) => rel === r || rel.startsWith(`${r}/`)) && !/\.(png|jpg|jpeg|webp|jar|wasm)$/i.test(rel)) {
+    if (codeRoots.some((r) => rel === r || rel.startsWith(`${r}/`)) && !/\.(png|jpg|jpeg|webp|ico|jar|wasm)$/i.test(rel)) {
         const text = fs.readFileSync(file, 'utf8');
         if (rel.startsWith('app/src/') || rel === 'app/build.gradle.kts') {
             if (text.includes('com.example')) {
@@ -140,6 +141,16 @@ for (const [target, expectedPlatformTarget] of [['windows', 'nsis'], ['linux', '
     }
 
     if (target === 'windows') {
+        if (pkg.build?.win?.icon !== 'assets/icon.ico') {
+            fail('desktop/windows/package.json build.win.icon must be assets/icon.ico');
+        }
+        if (pkg.build?.nsis?.installerIcon !== 'assets/icon.ico' || pkg.build?.nsis?.uninstallerIcon !== 'assets/icon.ico') {
+            fail('desktop/windows/package.json build.nsis.installerIcon and uninstallerIcon must be assets/icon.ico');
+        }
+        const icoBuf = fs.readFileSync(path.join(REPO_ROOT, 'desktop', 'windows', 'assets', 'icon.ico'));
+        if (icoBuf.length < 22 || icoBuf.readUInt16LE(0) !== 0 || icoBuf.readUInt16LE(2) !== 1 || icoBuf.readUInt16LE(4) < 4) {
+            fail('desktop/windows/assets/icon.ico must be a valid multi-resolution Windows ICO container');
+        }
         if (pkg.build?.nsis?.artifactName !== 'Filmsammlung-Setup.exe') {
             fail('desktop/windows/package.json build.nsis.artifactName must be Filmsammlung-Setup.exe');
         }

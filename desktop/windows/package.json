@@ -39,7 +39,7 @@
       }
     ],
     "win": {
-      "icon": "web-dist/icons/icon-512.png",
+      "icon": "assets/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -61,8 +61,8 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Filmsammlung",
       "uninstallDisplayName": "Filmsammlung",
-      "installerIcon": "web-dist/icons/icon-512.png",
-      "uninstallerIcon": "web-dist/icons/icon-512.png",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
       "deleteAppDataOnUninstall": false
     }
   }
