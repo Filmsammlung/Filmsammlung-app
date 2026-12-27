@@ -1,7 +1,7 @@
 {
   "name": "filmsammlung-desktop-windows",
   "version": "1.0.0",
-  "description": "Filmsammlung offline-first Windows desktop wrapper (com.filmsammlung.chvklm)",
+  "description": "Filmsammlung offline-first Windows desktop installer (com.filmsammlung.chvklm)",
   "main": "main.js",
   "private": true,
   "license": "MIT",
@@ -10,7 +10,7 @@
     "stage": "node stage-web.mjs",
     "stage:check": "node stage-web.mjs --check",
     "start": "npm run stage && electron .",
-    "build": "npm run stage && electron-builder --win portable --x64 --publish never",
+    "build": "npm run stage && electron-builder --win nsis --x64 --publish never",
     "build:nsis": "npm run stage && electron-builder --win nsis --x64 --publish never"
   },
   "devDependencies": {
@@ -30,11 +30,19 @@
       "preload.js",
       "web-dist/**/*"
     ],
+    "protocols": [
+      {
+        "name": "Filmsammlung Deep Link",
+        "schemes": [
+          "filmsammlung"
+        ]
+      }
+    ],
     "win": {
       "icon": "web-dist/icons/icon-512.png",
       "target": [
         {
-          "target": "portable",
+          "target": "nsis",
           "arch": [
             "x64"
           ]
@@ -43,15 +51,19 @@
       "signAndEditExecutable": true,
       "requestedExecutionLevel": "asInvoker"
     },
-    "portable": {
-      "artifactName": "Filmsammlung-Portable.exe"
-    },
     "nsis": {
       "artifactName": "Filmsammlung-Setup.exe",
       "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "shortcutName": "Filmsammlung",
+      "uninstallDisplayName": "Filmsammlung",
+      "installerIcon": "web-dist/icons/icon-512.png",
+      "uninstallerIcon": "web-dist/icons/icon-512.png",
+      "deleteAppDataOnUninstall": false
     }
   }
 }

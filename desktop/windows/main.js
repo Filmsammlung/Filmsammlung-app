@@ -5,7 +5,20 @@ const path = require('node:path');
 const APP_SCHEME = 'app';
 const APP_HOST = 'filmsammlung.local';
 const APP_ORIGIN = `${APP_SCHEME}://${APP_HOST}`;
+const DEEP_LINK_SCHEME = 'filmsammlung';
 const WEB_ROOT = path.join(__dirname, 'web-dist');
+
+// Deployed Cloudflare Workers allow https://filmsammlung.local & https://filmsammlung.github.io.
+// Bridge the custom Electron origin (app://filmsammlung.local) strictly for trusted worker hosts
+// so login (/auth/login, /auth/register, /auth/recover, /auth/me), cloud sync, and metadata APIs succeed.
+const WORKER_CORS_ORIGIN = 'https://filmsammlung.local';
+const TRUSTED_WORKER_ORIGINS = new Set([
+    'https://filmsammlung-db.luca-mathias.workers.dev',
+    'https://tmdb.luca-mathias.workers.dev',
+    'https://ddd-proxy.luca-mathias.workers.dev',
+    'https://translate.luca-mathias.workers.dev'
+]);
+const TRUSTED_WORKER_URL_FILTERS = Array.from(TRUSTED_WORKER_ORIGINS, (origin) => `${origin}/*`);
 
 const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -24,6 +37,10 @@ const MIME_TYPES = {
     '.txt': 'text/plain; charset=utf-8'
 };
 
+let mainWindow = null;
+let rendererReady = false;
+let pendingDeepLink = extractDeepLinkFromArgv(process.argv);
+
 protocol.registerSchemesAsPrivileged([
     {
         scheme: APP_SCHEME,
@@ -36,6 +53,99 @@ protocol.registerSchemesAsPrivileged([
         }
     }
 ]);
+
+// Pin persistent profile directory so auth sessions (localStorage/IndexedDB) survive restarts & upgrades.
+app.setName('Filmsammlung');
+app.setPath('userData', path.join(app.getPath('appData'), 'Filmsammlung'));
+app.setAppUserModelId('com.filmsammlung.chvklm');
+
+function isValidDeepLink(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+        const u = new URL(rawUrl.trim());
+        return u.protocol === `${DEEP_LINK_SCHEME}:`;
+    } catch {
+        return false;
+    }
+}
+
+function extractDeepLinkFromArgv(argv) {
+    if (!Array.isArray(argv)) return null;
+    for (const arg of argv) {
+        if (typeof arg === 'string' && arg.trim().toLowerCase().startsWith(`${DEEP_LINK_SCHEME}://`) && isValidDeepLink(arg)) {
+            return arg.trim();
+        }
+    }
+    return null;
+}
+
+function findHeaderKey(headers, targetLowerName) {
+    if (!headers || typeof headers !== 'object') return null;
+    return Object.keys(headers).find((k) => k.toLowerCase() === targetLowerName) || null;
+}
+
+function isTrustedWorkerUrl(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        return u.protocol === 'https:' && TRUSTED_WORKER_ORIGINS.has(u.origin);
+    } catch {
+        return false;
+    }
+}
+
+function registerWorkerCorsBridge() {
+    session.defaultSession.webRequest.onBeforeSendHeaders(
+        { urls: TRUSTED_WORKER_URL_FILTERS },
+        (details, callback) => {
+            if (!isTrustedWorkerUrl(details.url)) {
+                callback({ requestHeaders: details.requestHeaders });
+                return;
+            }
+            const requestHeaders = { ...(details.requestHeaders || {}) };
+            const originKey = findHeaderKey(requestHeaders, 'origin');
+            const currentOrigin = originKey ? String(requestHeaders[originKey] || '').trim() : '';
+            const initiator = String(details.initiator || '').trim();
+
+            if (currentOrigin === APP_ORIGIN || (!currentOrigin && initiator === APP_ORIGIN)) {
+                if (originKey && originKey !== 'Origin') {
+                    delete requestHeaders[originKey];
+                }
+                requestHeaders.Origin = WORKER_CORS_ORIGIN;
+            }
+
+            const refererKey = findHeaderKey(requestHeaders, 'referer');
+            const currentReferer = refererKey ? String(requestHeaders[refererKey] || '').trim() : '';
+            if (currentReferer.startsWith(APP_ORIGIN)) {
+                if (refererKey && refererKey !== 'Referer') {
+                    delete requestHeaders[refererKey];
+                }
+                requestHeaders.Referer = `${WORKER_CORS_ORIGIN}/`;
+            }
+
+            callback({ requestHeaders });
+        }
+    );
+
+    session.defaultSession.webRequest.onHeadersReceived(
+        { urls: TRUSTED_WORKER_URL_FILTERS },
+        (details, callback) => {
+            if (!isTrustedWorkerUrl(details.url)) {
+                callback({ responseHeaders: details.responseHeaders });
+                return;
+            }
+            const responseHeaders = { ...(details.responseHeaders || {}) };
+            const acaoKey = findHeaderKey(responseHeaders, 'access-control-allow-origin');
+            if (acaoKey) {
+                const rawVal = responseHeaders[acaoKey];
+                const vals = Array.isArray(rawVal) ? rawVal : [rawVal];
+                if (vals.some((v) => String(v || '').trim() === WORKER_CORS_ORIGIN)) {
+                    responseHeaders[acaoKey] = [APP_ORIGIN];
+                }
+            }
+            callback({ responseHeaders });
+        }
+    );
+}
 
 function resolveSafeWebPath(requestUrl) {
     let parsed;
@@ -90,7 +200,31 @@ function isSafeExternalUrl(rawUrl) {
     }
 }
 
+function dispatchPendingDeepLink() {
+    if (!mainWindow || mainWindow.isDestroyed() || !rendererReady || !pendingDeepLink) {
+        return;
+    }
+    const payload = pendingDeepLink;
+    pendingDeepLink = null;
+    mainWindow.webContents.executeJavaScript(
+        `window.handleIncomingInviteCode && window.handleIncomingInviteCode(${JSON.stringify(payload)});`
+    ).catch(() => {});
+}
+
+function handleIncomingDeepLink(rawUrl) {
+    if (!isValidDeepLink(rawUrl)) return;
+    pendingDeepLink = rawUrl.trim();
+    dispatchPendingDeepLink();
+}
+
+function focusMainWindow() {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+}
+
 function createMainWindow() {
+    rendererReady = false;
     const win = new BrowserWindow({
         width: 1280,
         height: 860,
@@ -109,9 +243,24 @@ function createMainWindow() {
             allowRunningInsecureContent: false
         }
     });
+    mainWindow = win;
+
+    win.on('closed', () => {
+        if (mainWindow === win) {
+            mainWindow = null;
+            rendererReady = false;
+        }
+    });
+
+    win.webContents.on('did-finish-load', () => {
+        rendererReady = true;
+        dispatchPendingDeepLink();
+    });
 
     win.webContents.setWindowOpenHandler(({ url }) => {
-        if (isSafeExternalUrl(url)) {
+        if (isValidDeepLink(url)) {
+            handleIncomingDeepLink(url);
+        } else if (isSafeExternalUrl(url)) {
             shell.openExternal(url);
         }
         return { action: 'deny' };
@@ -120,7 +269,9 @@ function createMainWindow() {
     win.webContents.on('will-navigate', (event, url) => {
         if (!url.startsWith(`${APP_ORIGIN}/`)) {
             event.preventDefault();
-            if (isSafeExternalUrl(url)) {
+            if (isValidDeepLink(url)) {
+                handleIncomingDeepLink(url);
+            } else if (isSafeExternalUrl(url)) {
                 shell.openExternal(url);
             }
         }
@@ -129,29 +280,47 @@ function createMainWindow() {
     win.loadURL(`${APP_ORIGIN}/filmsammlung.html`);
 }
 
-app.setAppUserModelId('com.filmsammlung.chvklm');
-
-app.whenReady().then(() => {
-    Menu.setApplicationMenu(null);
-    registerAppProtocol();
-
-    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-        const url = webContents?.getURL() || '';
-        const allowed = url.startsWith(`${APP_ORIGIN}/`) && (permission === 'media' || permission === 'clipboard-sanitized-write');
-        callback(allowed);
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+    app.quit();
+} else {
+    app.on('second-instance', (_event, argv) => {
+        const deepLink = extractDeepLinkFromArgv(argv);
+        if (deepLink) {
+            handleIncomingDeepLink(deepLink);
+        }
+        focusMainWindow();
     });
 
-    createMainWindow();
+    app.whenReady().then(() => {
+        if (process.defaultApp && process.argv.length >= 2) {
+            app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
+        } else {
+            app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME);
+        }
 
-    app.on('activate', () => {
-        if (BrowserWindow.getAllWindows().length === 0) {
-            createMainWindow();
+        Menu.setApplicationMenu(null);
+        registerAppProtocol();
+        registerWorkerCorsBridge();
+
+        session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+            const url = webContents?.getURL() || '';
+            const allowed = url.startsWith(`${APP_ORIGIN}/`) && (permission === 'media' || permission === 'clipboard-sanitized-write');
+            callback(allowed);
+        });
+
+        createMainWindow();
+
+        app.on('activate', () => {
+            if (BrowserWindow.getAllWindows().length === 0) {
+                createMainWindow();
+            }
+        });
+    });
+
+    app.on('window-all-closed', () => {
+        if (process.platform !== 'darwin') {
+            app.quit();
         }
     });
-});
-
-app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
-        app.quit();
-    }
-});
+}

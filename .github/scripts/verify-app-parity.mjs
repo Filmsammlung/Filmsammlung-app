@@ -120,8 +120,8 @@ for (const file of allFiles) {
     }
 }
 
-// Verify desktop wrapper configs (Windows EXE & Linux AppImage)
-for (const [target, expectedPlatformTarget] of [['windows', 'portable'], ['linux', 'AppImage']]) {
+// Verify desktop wrapper configs (Windows NSIS installer & Linux AppImage)
+for (const [target, expectedPlatformTarget] of [['windows', 'nsis'], ['linux', 'AppImage']]) {
     const pkgPath = path.join(REPO_ROOT, 'desktop', target, 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
     if (pkg.build?.appId !== EXPECTED_PACKAGE) {
@@ -136,6 +136,21 @@ for (const [target, expectedPlatformTarget] of [['windows', 'portable'], ['linux
     for (const reqSnippet of ['nodeIntegration: false', 'contextIsolation: true', 'sandbox: true', 'webSecurity: true', 'application/wasm']) {
         if (!mainText.includes(reqSnippet)) {
             fail(`desktop/${target}/main.js missing security/WASM invariant: ${reqSnippet}`);
+        }
+    }
+
+    if (target === 'windows') {
+        if (pkg.build?.nsis?.artifactName !== 'Filmsammlung-Setup.exe') {
+            fail('desktop/windows/package.json build.nsis.artifactName must be Filmsammlung-Setup.exe');
+        }
+        const protocols = pkg.build?.protocols;
+        if (!Array.isArray(protocols) || !protocols.some((p) => Array.isArray(p?.schemes) && p.schemes.includes('filmsammlung'))) {
+            fail('desktop/windows/package.json missing build.protocols scheme filmsammlung');
+        }
+        for (const winSnippet of ['https://filmsammlung.local', 'userData', 'setAsDefaultProtocolClient']) {
+            if (!mainText.includes(winSnippet)) {
+                fail(`desktop/windows/main.js missing installer/login invariant: ${winSnippet}`);
+            }
         }
     }
 
