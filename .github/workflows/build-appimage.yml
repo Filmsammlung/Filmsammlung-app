@@ -37,22 +37,14 @@ jobs:
 
       - name: Resolve semantic desktop version
         id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          RAW_VER=""
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            RAW_VER="${GITHUB_REF_NAME#v}"
-          else
-            RAW_VER="$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
-          fi
-          SEMVER="$(node -e '
-            const raw = (process.argv[1] || "1.0.0").trim();
-            const m = raw.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
-            if (!m) { console.log("1.0.0"); process.exit(0); }
-            console.log(`${m[1]}.${m[2] ?? "0"}.${m[3] ?? "0"}`);
-          ' "$RAW_VER")"
+          node .github/scripts/resolve-next-version.mjs
+          SEMVER="$(grep '^semver=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
           echo "desktop_version=$SEMVER" >> "$GITHUB_OUTPUT"
-          echo "Using desktop version: $SEMVER (raw: ${RAW_VER:-none})"
+          echo "Using desktop version: $SEMVER"
 
       - name: Install Linux desktop dependencies
         working-directory: desktop/linux

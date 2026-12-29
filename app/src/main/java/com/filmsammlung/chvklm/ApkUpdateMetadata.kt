@@ -24,7 +24,8 @@ sealed class ApkMetadataParseResult {
 
 object ApkUpdateMetadata {
   const val EXPECTED_PACKAGE = "com.filmsammlung.chvklm"
-  const val DEFAULT_MANIFEST_URL = "https://filmsammlung.github.io/app/android-release.json"
+  const val DEFAULT_MANIFEST_URL =
+    "https://github.com/Filmsammlung/Filmsammlung-app/releases/latest/download/filmsammlung-update.json"
   const val DEFAULT_GITHUB_RELEASE_API_URL =
     "https://api.github.com/repos/Filmsammlung/Filmsammlung-app/releases/latest"
 
@@ -81,9 +82,28 @@ object ApkUpdateMetadata {
       val uri = URI(trimmed)
       val scheme = uri.scheme?.lowercase(Locale.ROOT)
       val host = uri.host?.lowercase(Locale.ROOT)
-      scheme == "https" && !host.isNullOrBlank() && ALLOWED_HOSTS.contains(host)
+      val validPort = uri.port == -1 || uri.port == 443
+      scheme == "https" &&
+        !host.isNullOrBlank() &&
+        uri.userInfo == null &&
+        validPort &&
+        ALLOWED_HOSTS.contains(host)
     } catch (_: Exception) {
       false
+    }
+  }
+
+  fun classifyNetworkError(error: Throwable): String {
+    val msg = error.message.orEmpty()
+    return when {
+      error is SecurityException -> "invalid_url"
+      msg == "download_too_large" -> "download_too_large"
+      msg == "rate_limited" || msg == "http_429" -> "rate_limited"
+      error is java.net.UnknownHostException ||
+        error is java.net.ConnectException ||
+        error is java.net.SocketTimeoutException ||
+        error is java.net.NoRouteToHostException -> "offline"
+      else -> "network_error"
     }
   }
 

@@ -13,7 +13,29 @@ permissions:
   contents: write
 
 jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version_code: ${{ steps.ver.outputs.version_code }}
+      version_name: ${{ steps.ver.outputs.version_name }}
+      release_tag: ${{ steps.ver.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+
+      - name: Resolve next monotonic version
+        id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/resolve-next-version.mjs --bump-on-same-commit
+
   build-apk:
+    needs: resolve-version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -49,16 +71,14 @@ jobs:
           fi
 
       - name: Build Debug APK
+        env:
+          VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
+          VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
+          TAG: ${{ needs.resolve-version.outputs.release_tag }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDebug
+          ./gradlew :app:assembleDebug -PAPP_VERSION_CODE="$VERSION_CODE" -PAPP_VERSION_NAME="$VERSION_NAME"
           cp app/build/outputs/apk/debug/app-debug.apk Filmsammlung.apk
-          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
-          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            TAG="latest"
-          fi
           SHA256=$(sha256sum Filmsammlung.apk | awk '{print $1}')
           SIZE_BYTES=$(stat -c%s Filmsammlung.apk)
           printf '%s  Filmsammlung.apk\n' "$SHA256" > Filmsammlung.apk.sha256
@@ -70,10 +90,11 @@ jobs:
               "versionCode": int(os.environ["VERSION_CODE"]),
               "versionName": os.environ["VERSION_NAME"],
               "tagName": tag,
+              "commitSha": os.environ.get("GITHUB_SHA", ""),
               "apkUrl": f"https://github.com/Filmsammlung/Filmsammlung-app/releases/download/{tag}/Filmsammlung.apk",
               "sha256": os.environ["SHA256"].lower(),
               "sizeBytes": int(os.environ["SIZE_BYTES"]),
-              "releaseNotes": f"Filmsammlung Android APK ({tag})"
+              "releaseNotes": f"Filmsammlung Android APK v{os.environ['VERSION_NAME']} ({tag})"
           }
           with open("filmsammlung-update.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
@@ -92,21 +113,22 @@ jobs:
       - name: Publish APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
+          VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
+          TAG: ${{ needs.resolve-version.outputs.release_tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            TAG="latest"
-          fi
-          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
           SHA256=$(awk '{print $1}' Filmsammlung.apk.sha256)
-          NOTES="Automated Android APK build (versionCode: ${VERSION_CODE}, sha256: ${SHA256}). Sign with the same keystore to preserve local data on in-place updates."
+          NOTES="Automated Android APK build v${VERSION_NAME} (versionCode: ${VERSION_CODE}, sha256: ${SHA256}). Sign with the same keystore to preserve local data on in-place updates."
+          TITLE="Filmsammlung v${VERSION_NAME}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" Filmsammlung.apk Filmsammlung.apk.sha256 filmsammlung-update.json --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest
           else
-            gh release create "$TAG" Filmsammlung.apk Filmsammlung.apk.sha256 filmsammlung-update.json --title "Filmsammlung ($TAG)" --notes "$NOTES"
+            gh release create "$TAG" Filmsammlung.apk Filmsammlung.apk.sha256 filmsammlung-update.json --title "$TITLE" --notes "$NOTES" --latest
           fi
 
   build-release-aab:
+    needs: resolve-version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -213,17 +235,18 @@ jobs:
 
       - name: Verify versionCode and versionName
         if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
+          VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
         run: |
-          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
-          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           echo "Detected versionCode=$VERSION_CODE versionName=$VERSION_NAME"
           if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
-            echo "::error::Could not read versionCode or versionName from app/build.gradle.kts"
+            echo "::error::Could not resolve versionCode or versionName"
             exit 1
           fi
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
-            echo "Tag version=$TAG_VER (gradle versionName=$VERSION_NAME)"
+            echo "Tag version=$TAG_VER (resolved versionName=$VERSION_NAME)"
           fi
 
       - name: Build Signed Release AAB
@@ -232,9 +255,11 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+          VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
+          VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:bundleRelease
+          ./gradlew :app:bundleRelease -PAPP_VERSION_CODE="$VERSION_CODE" -PAPP_VERSION_NAME="$VERSION_NAME"
           cp app/build/outputs/bundle/release/app-release.aab Filmsammlung-release.aab
 
       - name: Clean up release keystore

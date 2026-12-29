@@ -128,4 +128,67 @@ class ApkUpdateMetadataTest {
     assertFalse(ApkUpdateMetadata.verifySha256(validSha, "0".repeat(64)))
     assertFalse(ApkUpdateMetadata.verifySha256("not-a-hash", validSha))
   }
+
+  @Test
+  fun defaultManifestUrlAndVersionComparisonEdgeCases() {
+    assertTrue(ApkUpdateMetadata.isAllowedApkUrl(ApkUpdateMetadata.DEFAULT_MANIFEST_URL))
+    assertTrue(ApkUpdateMetadata.DEFAULT_MANIFEST_URL.endsWith("/filmsammlung-update.json"))
+
+    assertFalse(ApkUpdateMetadata.isAllowedApkUrl("https://user:pass@github.com/Filmsammlung/Filmsammlung-app/releases/latest/download/filmsammlung-update.json"))
+    assertFalse(ApkUpdateMetadata.isAllowedApkUrl("https://github.com:8443/Filmsammlung/Filmsammlung-app/releases/latest/download/filmsammlung-update.json"))
+    assertTrue(ApkUpdateMetadata.isAllowedApkUrl("https://github.com:443/Filmsammlung/Filmsammlung-app/releases/latest/download/filmsammlung-update.json"))
+
+    assertFalse(ApkUpdateMetadata.isNewerVersion(0, 0))
+    assertFalse(ApkUpdateMetadata.isNewerVersion(-2, 1))
+    assertFalse(ApkUpdateMetadata.isNewerVersion(2, 2))
+    assertFalse(ApkUpdateMetadata.isNewerVersion(1, 2))
+    assertTrue(ApkUpdateMetadata.isNewerVersion(3, 2))
+  }
+
+  @Test
+  fun classifyNetworkError_distinguishesRateLimitOfflineAndSecurityErrors() {
+    assertEquals("rate_limited", ApkUpdateMetadata.classifyNetworkError(IllegalStateException("rate_limited")))
+    assertEquals("rate_limited", ApkUpdateMetadata.classifyNetworkError(IllegalStateException("http_429")))
+    assertEquals("offline", ApkUpdateMetadata.classifyNetworkError(java.net.UnknownHostException("no dns")))
+    assertEquals("offline", ApkUpdateMetadata.classifyNetworkError(java.net.SocketTimeoutException("timeout")))
+    assertEquals("invalid_url", ApkUpdateMetadata.classifyNetworkError(SecurityException("blocked host")))
+    assertEquals("download_too_large", ApkUpdateMetadata.classifyNetworkError(IllegalStateException("download_too_large")))
+    assertEquals("network_error", ApkUpdateMetadata.classifyNetworkError(IllegalStateException("http_500")))
+  }
+
+  @Test
+  fun buildInstallIntent_usesScopedFileProviderUriAndRequiredFlags() {
+    val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+    val updatesDir = java.io.File(context.cacheDir, "apk_updates").apply { mkdirs() }
+    val apkFile = java.io.File(updatesDir, "update-2.apk").apply { writeBytes(byteArrayOf(0x50, 0x4B)) }
+
+    val manager = ApkUpdateManager(
+      context = context,
+      activityProvider = { null },
+      webViewProvider = { null }
+    )
+    val intent = manager.buildInstallIntent(apkFile)
+
+    assertEquals(android.content.Intent.ACTION_VIEW, intent.action)
+    assertEquals("application/vnd.android.package-archive", intent.type)
+    assertTrue(
+      "Expected FLAG_GRANT_READ_URI_PERMISSION",
+      (intent.flags and android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0
+    )
+    assertTrue(
+      "Expected FLAG_ACTIVITY_NEW_TASK",
+      (intent.flags and android.content.Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+    )
+    val dataUri = intent.data
+    assertEquals("content", dataUri?.scheme)
+    assertEquals("${context.packageName}.fileprovider", dataUri?.authority)
+    assertEquals("/apk_updates/update-2.apk", dataUri?.path)
+    assertEquals(dataUri, intent.clipData?.getItemAt(0)?.uri)
+
+    val stateJson = org.json.JSONObject(manager.getStateJson())
+    assertTrue("Expected explicit candidate key in state JSON", stateJson.has("candidate"))
+    assertTrue("Expected null candidate when no update is staged", stateJson.isNull("candidate"))
+
+    apkFile.delete()
+  }
 }

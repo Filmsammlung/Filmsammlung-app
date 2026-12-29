@@ -1,6 +1,8 @@
 package com.filmsammlung.chvklm
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -12,6 +14,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.FileProvider
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -40,6 +43,7 @@ class ApkUpdateManager(
   @Volatile private var latestCandidate: ApkUpdateCandidate? = null
   @Volatile private var verifiedApkFile: File? = null
   @Volatile private var pendingInstallAfterPermission: Boolean = false
+  @Volatile private var installInFlight: Boolean = false
   @Volatile private var lastCheckedAtMs: Long = 0L
 
   fun getAppVersionInfoJson(): String {
@@ -79,6 +83,8 @@ class ApkUpdateManager(
           put("sizeBytes", cand.sizeBytes)
           put("source", cand.source)
         })
+      } else {
+        put("candidate", JSONObject.NULL)
       }
     }.toString()
   }
@@ -127,7 +133,8 @@ class ApkUpdateManager(
           }
         }
       } catch (e: Exception) {
-        setState(status = "error", errorCode = "network_error", errorDetail = e.message.orEmpty().take(160))
+        val code = ApkUpdateMetadata.classifyNetworkError(e)
+        setState(status = "error", errorCode = code, errorDetail = e.message.orEmpty().take(160))
       }
     }
   }
@@ -187,20 +194,27 @@ class ApkUpdateManager(
         }
         verifiedApkFile = finalFile
         setState(status = "ready_to_install", progress = 100)
-      } catch (e: SecurityException) {
-        partFile?.delete()
-        verifiedApkFile = null
-        setState(status = "error", errorCode = "invalid_url", errorDetail = e.message.orEmpty().take(160), progress = 0)
-      } catch (e: IllegalStateException) {
-        partFile?.delete()
-        verifiedApkFile = null
-        val code = if (e.message == "download_too_large") "download_too_large" else "network_error"
-        setState(status = "error", errorCode = code, errorDetail = e.message.orEmpty().take(160), progress = 0)
       } catch (e: Exception) {
         partFile?.delete()
         verifiedApkFile = null
-        setState(status = "error", errorCode = "network_error", errorDetail = e.message.orEmpty().take(160), progress = 0)
+        val code = ApkUpdateMetadata.classifyNetworkError(e)
+        setState(status = "error", errorCode = code, errorDetail = e.message.orEmpty().take(160), progress = 0)
       }
+    }
+  }
+
+  @VisibleForTesting
+  internal fun buildInstallIntent(apkFile: File): Intent {
+    val uri = FileProvider.getUriForFile(
+      context,
+      "${context.packageName}.fileprovider",
+      apkFile
+    )
+    return Intent(Intent.ACTION_VIEW).apply {
+      setDataAndType(uri, "application/vnd.android.package-archive")
+      clipData = ClipData.newRawUri("Filmsammlung APK", uri)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
   }
 
@@ -211,63 +225,62 @@ class ApkUpdateManager(
       setState(status = "error", errorCode = "missing_metadata")
       return
     }
+    if (installInFlight) return
+    installInFlight = true
 
-    // Re-verify integrity and signing identity immediately before handing off to the installer.
-    if (!verifyFileSha256(apkFile, cand.sha256)) {
-      apkFile.delete()
-      verifiedApkFile = null
-      setState(status = "error", errorCode = "checksum_mismatch")
-      return
-    }
-    val archiveError = verifyArchiveMatchesApp(apkFile, cand.versionCode)
-    if (archiveError != null) {
-      apkFile.delete()
-      verifiedApkFile = null
-      setState(status = "error", errorCode = archiveError)
-      return
-    }
-
-    if (!canRequestPackageInstalls()) {
-      pendingInstallAfterPermission = true
-      setState(status = "permission_required")
-      openUnknownSourcesSettings()
-      return
-    }
-
-    pendingInstallAfterPermission = false
-    mainHandler.post {
+    executor.execute {
       try {
-        val uri = FileProvider.getUriForFile(
-          context,
-          "${context.packageName}.fileprovider",
-          apkFile
-        )
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-          setDataAndType(uri, "application/vnd.android.package-archive")
-          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // Re-verify integrity and signing identity off the main thread before installer handoff.
+        if (!verifyFileSha256(apkFile, cand.sha256)) {
+          apkFile.delete()
+          verifiedApkFile = null
+          setState(status = "error", errorCode = "checksum_mismatch")
+          return@execute
         }
-        val targetActivity = activityProvider()
-        val resolved = installIntent.resolveActivity(context.packageManager)
-        if (resolved == null) {
-          setState(status = "error", errorCode = "no_installer")
-          Toast.makeText(context, context.getString(R.string.apk_update_no_installer), Toast.LENGTH_LONG).show()
-          return@post
+        val archiveError = verifyArchiveMatchesApp(apkFile, cand.versionCode)
+        if (archiveError != null) {
+          apkFile.delete()
+          verifiedApkFile = null
+          setState(status = "error", errorCode = archiveError)
+          return@execute
         }
-        if (targetActivity != null && !targetActivity.isFinishing) {
-          targetActivity.startActivity(installIntent)
-        } else {
-          context.startActivity(installIntent)
+
+        if (!canRequestPackageInstalls()) {
+          pendingInstallAfterPermission = true
+          setState(status = "permission_required")
+          openUnknownSourcesSettings()
+          return@execute
         }
-        setState(status = "ready_to_install", progress = 100)
-      } catch (e: Exception) {
-        setState(status = "error", errorCode = "no_installer", errorDetail = e.message.orEmpty().take(160))
+
+        pendingInstallAfterPermission = false
+        mainHandler.post {
+          try {
+            val installIntent = buildInstallIntent(apkFile)
+            val targetActivity = activityProvider()
+            if (targetActivity != null && !targetActivity.isFinishing && !targetActivity.isDestroyed) {
+              targetActivity.startActivity(installIntent)
+            } else {
+              context.startActivity(installIntent)
+            }
+            setState(status = "ready_to_install", progress = 100)
+          } catch (_: ActivityNotFoundException) {
+            setState(status = "error", errorCode = "no_installer")
+            Toast.makeText(context, context.getString(R.string.apk_update_no_installer), Toast.LENGTH_LONG).show()
+          } catch (e: Exception) {
+            setState(status = "error", errorCode = "no_installer", errorDetail = e.message.orEmpty().take(160))
+          }
+        }
+      } finally {
+        installInFlight = false
       }
     }
   }
 
   fun openUnknownSourcesSettings() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    if (verifiedApkFile?.isFile == true && latestCandidate != null) {
+      pendingInstallAfterPermission = true
+    }
     mainHandler.post {
       try {
         val intent = Intent(
@@ -277,21 +290,27 @@ class ApkUpdateManager(
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         val targetActivity = activityProvider()
-        if (targetActivity != null && !targetActivity.isFinishing) {
+        if (targetActivity != null && !targetActivity.isFinishing && !targetActivity.isDestroyed) {
           targetActivity.startActivity(intent)
         } else {
           context.startActivity(intent)
         }
       } catch (_: Exception) {
+        pendingInstallAfterPermission = false
         setState(status = "error", errorCode = "no_installer")
       }
     }
   }
 
   fun onHostResume() {
-    if (pendingInstallAfterPermission && canRequestPackageInstalls()) {
-      pendingInstallAfterPermission = false
-      installVerifiedApk()
+    if (pendingInstallAfterPermission) {
+      if (canRequestPackageInstalls()) {
+        pendingInstallAfterPermission = false
+        installVerifiedApk()
+      } else {
+        pendingInstallAfterPermission = false
+        setState(status = if (verifiedApkFile?.isFile == true) "permission_required" else "idle")
+      }
     } else if (currentStatus == "permission_required" && canRequestPackageInstalls()) {
       setState(status = if (verifiedApkFile?.isFile == true) "ready_to_install" else "idle")
     }
@@ -324,14 +343,19 @@ class ApkUpdateManager(
       ApkUpdateMetadata.DEFAULT_MANIFEST_URL
     }
 
-    val manifestText = try {
+    val manifestText = if (overrideUrl.isNotEmpty()) {
       fetchTextHttps(manifestUrl, accept = "application/json")
-    } catch (_: Exception) {
-      null
+    } else {
+      try {
+        fetchTextHttps(manifestUrl, accept = "application/json")
+      } catch (e: Exception) {
+        if (ApkUpdateMetadata.classifyNetworkError(e) == "offline") throw e
+        null
+      }
     }
     if (!manifestText.isNullOrBlank()) {
       val parsed = ApkUpdateMetadata.parseManifestJson(manifestText)
-      if (parsed is ApkMetadataParseResult.Valid || parsed is ApkMetadataParseResult.Invalid) {
+      if (overrideUrl.isNotEmpty() || parsed is ApkMetadataParseResult.Valid || parsed is ApkMetadataParseResult.Invalid) {
         return parsed
       }
     }
@@ -388,6 +412,9 @@ class ApkUpdateManager(
           currentUrl = URL(URL(currentUrl), location).toString()
           continue
         }
+        if (code == 429 || (code == 403 && conn.getHeaderField("X-RateLimit-Remaining") == "0")) {
+          throw IllegalStateException("rate_limited")
+        }
         if (code !in 200..299) {
           throw IllegalStateException("http_$code")
         }
@@ -438,6 +465,9 @@ class ApkUpdateManager(
           if (location.isBlank()) throw IllegalStateException("empty_redirect")
           currentUrl = URL(URL(currentUrl), location).toString()
           continue
+        }
+        if (code == 429 || (code == 403 && conn.getHeaderField("X-RateLimit-Remaining") == "0")) {
+          throw IllegalStateException("rate_limited")
         }
         if (code !in 200..299) {
           throw IllegalStateException("http_$code")

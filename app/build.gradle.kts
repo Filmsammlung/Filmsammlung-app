@@ -10,12 +10,21 @@ android {
   namespace = "com.filmsammlung.chvklm"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
+  val overrideVersionCode = (
+    providers.gradleProperty("APP_VERSION_CODE").orNull
+      ?: providers.environmentVariable("APP_VERSION_CODE").orNull
+  )?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+  val overrideVersionName = (
+    providers.gradleProperty("APP_VERSION_NAME").orNull
+      ?: providers.environmentVariable("APP_VERSION_NAME").orNull
+  )?.trim()?.takeIf { it.isNotEmpty() }
+
   defaultConfig {
     applicationId = "com.filmsammlung.chvklm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = overrideVersionCode ?: 1
+    versionName = overrideVersionName ?: "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
