@@ -118,4 +118,47 @@ class TrailerAndFullscreenTest {
 
     controller.destroy()
   }
+
+  @Test
+  fun webViewConfiguresNoCacheAndConflictModalAssetsBundled() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val html = context.assets.open("filmsammlung.html").bufferedReader(Charsets.UTF_8).use { it.readText() }
+    assertTrue("viewport-fit=cover should be present", html.contains("viewport-fit=cover"))
+    assertTrue("#group-conflict-dialog must exist in bundled HTML", html.contains("id=\"group-conflict-dialog\""))
+    assertTrue("#btn-group-conflict-merge must exist in bundled HTML", html.contains("id=\"btn-group-conflict-merge\""))
+    assertTrue("#group-conflict-diag-readout must exist in bundled HTML", html.contains("id=\"group-conflict-diag-readout\""))
+
+    val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+    val activity = controller.get()
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+    val webView = activity.getActiveWebViewForTest() ?: findFirstWebView(activity.window.decorView)
+    org.junit.Assert.assertNotNull("Expected WebView inside MainActivity", webView)
+    assertTrue(
+      "WebView must disable stale HTTP caching with LOAD_NO_CACHE",
+      webView!!.settings.cacheMode == android.webkit.WebSettings.LOAD_NO_CACHE
+    )
+    assertFalse(
+      "WebView must disable builtInZoomControls",
+      webView.settings.builtInZoomControls
+    )
+
+    val req = object : android.webkit.WebResourceRequest {
+      override fun getUrl(): Uri = Uri.parse("https://filmsammlung.local/filmsammlung.html")
+      override fun isForMainFrame(): Boolean = true
+      override fun isRedirect(): Boolean = false
+      override fun hasGesture(): Boolean = false
+      override fun getMethod(): String = "GET"
+      override fun getRequestHeaders(): MutableMap<String, String> = mutableMapOf()
+    }
+    val res = webView.webViewClient?.shouldInterceptRequest(webView, req)
+    org.junit.Assert.assertNotNull("Expected intercepted response for filmsammlung.local", res)
+    val cacheControl = res?.responseHeaders?.get("Cache-Control") ?: ""
+    assertTrue(
+      "Local WebView assets must emit Cache-Control no-store",
+      cacheControl.contains("no-store")
+    )
+
+    controller.destroy()
+  }
 }

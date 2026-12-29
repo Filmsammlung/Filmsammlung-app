@@ -804,8 +804,12 @@ fun FilmsammlungWebViewScreen(
         settings.apply {
           javaScriptEnabled = true
           domStorageEnabled = true
+          cacheMode = WebSettings.LOAD_NO_CACHE
           useWideViewPort = true
           loadWithOverviewMode = false
+          setSupportZoom(false)
+          builtInZoomControls = false
+          displayZoomControls = false
           allowFileAccess = false
           allowContentAccess = true
           mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -924,7 +928,11 @@ fun FilmsammlungWebViewScreen(
                   encoding,
                   200,
                   "OK",
-                  mapOf("Access-Control-Allow-Origin" to LOCAL_ORIGIN),
+                  mapOf(
+                    "Access-Control-Allow-Origin" to LOCAL_ORIGIN,
+                    "Cache-Control" to "no-store, no-cache, must-revalidate",
+                    "Pragma" to "no-cache"
+                  ),
                   stream
                 )
               } catch (_: Exception) {
