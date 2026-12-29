@@ -30,6 +30,12 @@ cd desktop/linux && npm install --no-audit --no-fund && npm run build
 - **`.github/workflows/build-exe.yml`:** Builds Windows NSIS installer `Filmsammlung-Setup.exe` (x64, unsigned by default or signed only when optional `WINDOWS_CSC_LINK` / `WINDOWS_CSC_KEY_PASSWORD` secrets are configured). See `desktop/windows/README.md`.
 - **`.github/workflows/build-appimage.yml`:** Builds x86_64 `Filmsammlung-x86_64.AppImage` and verifies squashfs payload + offline WASM integrity. See `desktop/linux/README.md`.
 
+## Sideload APK Updates & Same-Keystore Requirement
+- Android APK builds include an opt-in sideload update checker (`ApkUpdateManager` + `ApkUpdateMetadata` + `AndroidUpdateBridge`, hidden on Web/PWA, Apple PWA, Windows `.exe`, and Linux `.AppImage`).
+- Release metadata contract (`filmsammlung-update.json` or GitHub Releases API) must come from allowlisted HTTPS hosts (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `filmsammlung.github.io`) and include `versionCode`, `apkUrl`, and a 64-character hex `sha256` checksum. Updates missing metadata or failing SHA-256 verification are refused.
+- Downloaded APKs are staged only in app-private `cacheDir/apk_updates/`, exposed strictly via `androidx.core.content.FileProvider` (`@xml/apk_update_paths`, `${applicationId}.fileprovider`, `FLAG_GRANT_READ_URI_PERMISSION`), and require `REQUEST_INSTALL_PACKAGES` ("Install unknown apps") before launching the Android package installer.
+- **Same-Keystore Requirement:** Before launching the installer, `ApkUpdateManager` compares the downloaded APK's signing certificate SHA-256 digest against the installed app's certificate. Always sign updates with the **same keystore** used for the installed build (do not rotate keys across sideload releases), otherwise Android rejects in-place updates and `ApkUpdateManager` blocks installation to protect local user data.
+
 ## License
 Distributed under the MIT License. See `LICENSE` for details. Movie metadata provided by [TMDB](https://www.themoviedb.org/).
 

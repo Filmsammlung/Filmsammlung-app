@@ -50,6 +50,14 @@
     public *;
 }
 
+-keep class com.filmsammlung.chvklm.AndroidUpdateBridge {
+    public *;
+}
+
+-keepclassmembers class com.filmsammlung.chvklm.AndroidUpdateBridge {
+    public *;
+}
+
 # Preserve line numbers and obfuscated source filename for release stack traces
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile

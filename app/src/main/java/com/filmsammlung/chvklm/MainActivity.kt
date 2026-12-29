@@ -78,6 +78,14 @@ private const val KEY_LAST_HANDLED_INTENT_URI = "last_handled_intent_uri"
 class MainActivity : ComponentActivity() {
   private var pendingInvitePayload by mutableStateOf<String?>(null)
   private var lastHandledIntentUri: String? = null
+  private var activeWebView: WebView? = null
+  private val apkUpdateManager: ApkUpdateManager by lazy {
+    ApkUpdateManager(
+      context = applicationContext,
+      activityProvider = { this },
+      webViewProvider = { activeWebView }
+    )
+  }
 
   private fun extractInvitePayload(intent: Intent?): Pair<String, String>? {
     val rawUri = intent?.dataString?.trim().orEmpty()
@@ -130,7 +138,9 @@ class MainActivity : ComponentActivity() {
           FilmsammlungWebViewScreen(
             pendingInvitePayload = pendingInvitePayload,
             onInviteDispatched = { pendingInvitePayload = null },
-            onFullscreenChanged = { isVideoFullscreen = it }
+            onFullscreenChanged = { isVideoFullscreen = it },
+            apkUpdateManager = apkUpdateManager,
+            onWebViewReady = { activeWebView = it }
           )
         }
       }
@@ -152,6 +162,48 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     handleIncomingIntent(intent)
+    apkUpdateManager.onHostResume()
+  }
+}
+
+@Keep
+private class AndroidUpdateBridge(private val updater: ApkUpdateManager) {
+  @Keep
+  @JavascriptInterface
+  fun getAppVersionInfo(): String = updater.getAppVersionInfoJson()
+
+  @Keep
+  @JavascriptInterface
+  fun getState(): String = updater.getStateJson()
+
+  @Keep
+  @JavascriptInterface
+  fun checkForUpdates(manifestUrlOverride: String?) {
+    updater.checkForUpdates(manifestUrlOverride)
+  }
+
+  @Keep
+  @JavascriptInterface
+  fun downloadAndVerify() {
+    updater.downloadAndVerify()
+  }
+
+  @Keep
+  @JavascriptInterface
+  fun installVerifiedApk() {
+    updater.installVerifiedApk()
+  }
+
+  @Keep
+  @JavascriptInterface
+  fun openUnknownSourcesSettings() {
+    updater.openUnknownSourcesSettings()
+  }
+
+  @Keep
+  @JavascriptInterface
+  fun clearCachedUpdate() {
+    updater.clearCachedUpdate()
   }
 }
 
@@ -411,7 +463,9 @@ private class AndroidTriggerCheckBridge(
 fun FilmsammlungWebViewScreen(
   pendingInvitePayload: String? = null,
   onInviteDispatched: () -> Unit = {},
-  onFullscreenChanged: (Boolean) -> Unit = {}
+  onFullscreenChanged: (Boolean) -> Unit = {},
+  apkUpdateManager: ApkUpdateManager? = null,
+  onWebViewReady: (WebView?) -> Unit = {}
 ) {
   val context = LocalContext.current
   val activity = context as? Activity
@@ -666,6 +720,9 @@ fun FilmsammlungWebViewScreen(
           ),
           "AndroidBarcodeBridge"
         )
+        if (apkUpdateManager != null) {
+          addJavascriptInterface(AndroidUpdateBridge(apkUpdateManager), "AndroidUpdateBridge")
+        }
 
         setDownloadListener { url, _, contentDisposition, mimeType, _ ->
           if (url.startsWith("blob:") || url.startsWith("data:")) {
@@ -890,6 +947,7 @@ fun FilmsammlungWebViewScreen(
 
         loadUrl("$LOCAL_ORIGIN/filmsammlung.html")
         webViewRef = this
+        onWebViewReady(this)
       }
     }
   )
