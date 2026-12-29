@@ -151,8 +151,17 @@ for (const [target, expectedPlatformTarget] of [['windows', 'nsis'], ['linux', '
         if (icoBuf.length < 22 || icoBuf.readUInt16LE(0) !== 0 || icoBuf.readUInt16LE(2) !== 1 || icoBuf.readUInt16LE(4) < 4) {
             fail('desktop/windows/assets/icon.ico must be a valid multi-resolution Windows ICO container');
         }
+        if (pkg.build?.win?.signAndEditExecutable !== true) {
+            fail('desktop/windows/package.json build.win.signAndEditExecutable must be true');
+        }
         if (pkg.build?.nsis?.artifactName !== 'Filmsammlung-Setup.exe') {
             fail('desktop/windows/package.json build.nsis.artifactName must be Filmsammlung-Setup.exe');
+        }
+        const buildExeText = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'build-exe.yml'), 'utf8');
+        for (const androidSecret of ['UPLOAD_KEYSTORE_BASE64', 'UPLOAD_STORE_PASSWORD', 'UPLOAD_KEY_ALIAS', 'UPLOAD_KEY_PASSWORD']) {
+            if (buildExeText.includes(androidSecret)) {
+                fail(`.github/workflows/build-exe.yml must not reference Android keystore secret ${androidSecret}`);
+            }
         }
         const protocols = pkg.build?.protocols;
         if (!Array.isArray(protocols) || !protocols.some((p) => Array.isArray(p?.schemes) && p.schemes.includes('filmsammlung'))) {

@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build-windows-installer:
@@ -49,6 +50,175 @@ jobs:
           echo "desktop_version=$SEMVER" >> "$GITHUB_OUTPUT"
           echo "Using desktop version: $SEMVER"
 
+      - name: Resolve and validate Windows code signing configuration
+        id: signing
+        env:
+          WINDOWS_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+          WINDOWS_CSC_TIMESTAMP_URL: ${{ secrets.WINDOWS_CSC_TIMESTAMP_URL }}
+          AZURE_TS_ENDPOINT: ${{ secrets.AZURE_TS_ENDPOINT }}
+          AZURE_TS_ACCOUNT_NAME: ${{ secrets.AZURE_TS_ACCOUNT_NAME }}
+          AZURE_TS_CERT_PROFILE: ${{ secrets.AZURE_TS_CERT_PROFILE }}
+          AZURE_TS_PUBLISHER_NAME: ${{ secrets.AZURE_TS_PUBLISHER_NAME }}
+          AZURE_TS_TIMESTAMP_URL: ${{ secrets.AZURE_TS_TIMESTAMP_URL }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+          HAS_PFX=false
+          HAS_AZURE=false
+          if [ -n "${WINDOWS_CSC_LINK:-}" ] || [ -n "${WINDOWS_CSC_KEY_PASSWORD:-}" ] || [ -n "${WINDOWS_CSC_TIMESTAMP_URL:-}" ]; then
+            HAS_PFX=true
+          fi
+          if [ -n "${AZURE_TS_ENDPOINT:-}" ] || [ -n "${AZURE_TS_ACCOUNT_NAME:-}" ] || [ -n "${AZURE_TS_CERT_PROFILE:-}" ] || [ -n "${AZURE_TS_PUBLISHER_NAME:-}" ] || [ -n "${AZURE_TS_TIMESTAMP_URL:-}" ] || [ -n "${AZURE_TENANT_ID:-}" ] || [ -n "${AZURE_CLIENT_ID:-}" ] || [ -n "${AZURE_CLIENT_SECRET:-}" ] || [ -n "${AZURE_SUBSCRIPTION_ID:-}" ]; then
+            HAS_AZURE=true
+          fi
+
+          if [ "$HAS_PFX" = true ] && [ "$HAS_AZURE" = true ]; then
+            echo "::error::Both PFX (WINDOWS_CSC_*) and Azure Trusted Signing (AZURE_*) secrets are configured. Configure only one Windows signing method."
+            exit 1
+          fi
+
+          if [ "$HAS_PFX" = false ] && [ "$HAS_AZURE" = false ]; then
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+            echo "timestamp_url=" >> "$GITHUB_OUTPUT"
+            echo "csc_kind=" >> "$GITHUB_OUTPUT"
+            echo "::warning::No Windows code-signing secrets configured; building unsigned Filmsammlung-Setup.exe. Microsoft Defender / SmartScreen heuristics (e.g., Unknown Publisher or Settings Modifier) may flag unsigned installers."
+            {
+              echo "### Windows Code Signing: Unsigned Build"
+              echo "No Windows code-signing secrets (\`WINDOWS_CSC_LINK\` / \`WINDOWS_CSC_KEY_PASSWORD\` or \`AZURE_TS_*\` / \`AZURE_*\`) are configured."
+              echo "- \`Filmsammlung-Setup.exe\` will be built **unsigned**."
+              echo "- Windows Defender / Microsoft Defender SmartScreen heuristics (for example *Unknown Publisher* or *Settings Modifier*) may warn users when running unsigned installers."
+              echo "- See \`desktop/windows/README.md\` to opt in to PFX or Azure Trusted Signing."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$HAS_PFX" = true ]; then
+            MISSING=""
+            [ -z "${WINDOWS_CSC_LINK:-}" ] && MISSING="$MISSING WINDOWS_CSC_LINK"
+            [ -z "${WINDOWS_CSC_KEY_PASSWORD:-}" ] && MISSING="$MISSING WINDOWS_CSC_KEY_PASSWORD"
+            if [ -n "$MISSING" ]; then
+              echo "::error::Incomplete PFX signing configuration; missing:${MISSING}. Set both WINDOWS_CSC_LINK and WINDOWS_CSC_KEY_PASSWORD."
+              exit 1
+            fi
+
+            TS_URL="${WINDOWS_CSC_TIMESTAMP_URL:-http://timestamp.digicert.com}"
+            if ! [[ "$TS_URL" =~ ^https?:// ]]; then
+              echo "::error::WINDOWS_CSC_TIMESTAMP_URL must start with http:// or https://."
+              exit 1
+            fi
+
+            if [[ "${WINDOWS_CSC_LINK}" =~ ^https:// ]]; then
+              echo "csc_kind=url" >> "$GITHUB_OUTPUT"
+            elif [[ "${WINDOWS_CSC_LINK}" =~ ^http:// ]]; then
+              echo "::error::WINDOWS_CSC_LINK must not use plain http://; provide base64 PFX data or an https:// URL."
+              exit 1
+            else
+              PFX_PATH="$(cygpath -w "${RUNNER_TEMP}/win-signing-cert.pfx")"
+              export PFX_TEST_PATH="$PFX_PATH"
+              node -e '
+                const fs = require("node:fs");
+                const raw = String(process.env.WINDOWS_CSC_LINK || "");
+                const lines = raw.split(/\r?\n/).filter((ln) => !ln.trim().startsWith("-----"));
+                const cleaned = lines.join("").replace(/\s+/g, "");
+                if (!cleaned || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(cleaned)) {
+                  console.error("::error::WINDOWS_CSC_LINK is neither an https:// URL nor valid base64 PFX data.");
+                  process.exit(1);
+                }
+                const normalized = cleaned.replace(/-/g, "+").replace(/_/g, "/");
+                const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+                const buf = Buffer.from(padded, "base64");
+                if (buf.length < 32 || buf[0] !== 0x30) {
+                  console.error("::error::Decoded WINDOWS_CSC_LINK is not a valid PKCS#12/PFX container.");
+                  process.exit(1);
+                }
+                fs.writeFileSync(process.env.PFX_TEST_PATH, buf);
+              '
+              pwsh -NoLogo -NoProfile -NonInteractive -Command '
+                $ErrorActionPreference = "Stop"
+                $certs = [System.Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+                $certs.Import($env:PFX_TEST_PATH, $env:WINDOWS_CSC_KEY_PASSWORD, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+                if ($certs.Count -eq 0) { throw "Decoded PFX contains zero certificates." }
+                $hasKey = $false
+                foreach ($c in $certs) {
+                  if ($c.HasPrivateKey) { $hasKey = $true }
+                }
+                if (-not $hasKey) { throw "Decoded PFX does not include a private key." }
+                Write-Host ("Validated PFX certificate entries: {0}" -f $certs.Count)
+              '
+              echo "csc_kind=file" >> "$GITHUB_OUTPUT"
+            fi
+
+            echo "mode=pfx" >> "$GITHUB_OUTPUT"
+            echo "timestamp_url=${TS_URL}" >> "$GITHUB_OUTPUT"
+            echo "Validated PFX code-signing secrets (RFC 3161 timestamp server: ${TS_URL})."
+            exit 0
+          fi
+
+          # Azure Trusted Signing (Artifact Signing) validation: Service Principal or OIDC
+          MISSING=""
+          [ -z "${AZURE_TS_ENDPOINT:-}" ] && MISSING="$MISSING AZURE_TS_ENDPOINT"
+          [ -z "${AZURE_TS_ACCOUNT_NAME:-}" ] && MISSING="$MISSING AZURE_TS_ACCOUNT_NAME"
+          [ -z "${AZURE_TS_CERT_PROFILE:-}" ] && MISSING="$MISSING AZURE_TS_CERT_PROFILE"
+          [ -z "${AZURE_TS_PUBLISHER_NAME:-}" ] && MISSING="$MISSING AZURE_TS_PUBLISHER_NAME"
+          [ -z "${AZURE_TENANT_ID:-}" ] && MISSING="$MISSING AZURE_TENANT_ID"
+          [ -z "${AZURE_CLIENT_ID:-}" ] && MISSING="$MISSING AZURE_CLIENT_ID"
+          if [ -z "${AZURE_CLIENT_SECRET:-}" ] && [ -z "${AZURE_SUBSCRIPTION_ID:-}" ]; then
+            MISSING="$MISSING AZURE_CLIENT_SECRET_or_AZURE_SUBSCRIPTION_ID"
+          fi
+          if [ -n "$MISSING" ]; then
+            echo "::error::Incomplete Azure Trusted Signing configuration; missing:${MISSING}."
+            exit 1
+          fi
+          if ! [[ "${AZURE_TS_ENDPOINT}" =~ ^https:// ]]; then
+            echo "::error::AZURE_TS_ENDPOINT must be a valid https:// Azure Trusted Signing endpoint."
+            exit 1
+          fi
+
+          TS_URL="${AZURE_TS_TIMESTAMP_URL:-${WINDOWS_CSC_TIMESTAMP_URL:-http://timestamp.acs.microsoft.com}}"
+          if ! [[ "$TS_URL" =~ ^https?:// ]]; then
+            echo "::error::AZURE_TS_TIMESTAMP_URL must start with http:// or https://."
+            exit 1
+          fi
+
+          if [ -n "${AZURE_CLIENT_SECRET:-}" ]; then
+            echo "mode=azure-sp" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=azure-oidc" >> "$GITHUB_OUTPUT"
+          fi
+          echo "timestamp_url=${TS_URL}" >> "$GITHUB_OUTPUT"
+          echo "csc_kind=azure" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Azure via OIDC (Trusted Signing)
+        if: steps.signing.outputs.mode == 'azure-oidc'
+        uses: azure/login@a65d910e8af852a8061c627c456678983e180302 # v2.2.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+
+      - name: Ensure Azure Trusted Signing tools and active session
+        if: startsWith(steps.signing.outputs.mode, 'azure-')
+        env:
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+          if [ "$SIGN_MODE" = "azure-oidc" ]; then
+            az account show --only-show-errors >/dev/null
+          fi
+          pwsh -NoLogo -NoProfile -NonInteractive -Command '
+            $ErrorActionPreference = "Stop"
+            if (-not (Get-Module -ListAvailable -Name TrustedSigning)) {
+              Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
+              Install-Module -Name TrustedSigning -Scope CurrentUser -Force -AllowClobber
+            }
+            Import-Module TrustedSigning -Force
+          '
+
       - name: Install Windows desktop dependencies
         working-directory: desktop/windows
         run: |
@@ -58,45 +228,149 @@ jobs:
       - name: Stage PWA assets and build Windows NSIS installer
         working-directory: desktop/windows
         env:
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          CSC_KIND: ${{ steps.signing.outputs.csc_kind }}
+          TIMESTAMP_URL: ${{ steps.signing.outputs.timestamp_url }}
+          DESKTOP_VERSION: ${{ steps.version.outputs.desktop_version }}
           WINDOWS_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
           WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
-          DESKTOP_VERSION: ${{ steps.version.outputs.desktop_version }}
+          AZURE_TS_ENDPOINT: ${{ secrets.AZURE_TS_ENDPOINT }}
+          AZURE_TS_ACCOUNT_NAME: ${{ secrets.AZURE_TS_ACCOUNT_NAME }}
+          AZURE_TS_CERT_PROFILE: ${{ secrets.AZURE_TS_CERT_PROFILE }}
+          AZURE_TS_PUBLISHER_NAME: ${{ secrets.AZURE_TS_PUBLISHER_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           npm run stage
-          if [ -n "${WINDOWS_CSC_LINK:-}" ] && [ -n "${WINDOWS_CSC_KEY_PASSWORD:-}" ]; then
-            echo "Optional Authenticode signing secret detected; enabling CSC signing."
-            export CSC_LINK="$WINDOWS_CSC_LINK"
-            export CSC_KEY_PASSWORD="$WINDOWS_CSC_KEY_PASSWORD"
+          if [ "$SIGN_MODE" = "pfx" ]; then
+            if [ "$CSC_KIND" = "file" ]; then
+              export WIN_CSC_LINK="$(cygpath -w "${RUNNER_TEMP}/win-signing-cert.pfx")"
+            else
+              export WIN_CSC_LINK="$WINDOWS_CSC_LINK"
+            fi
+            export WIN_CSC_KEY_PASSWORD="$WINDOWS_CSC_KEY_PASSWORD"
           else
-            echo "No WINDOWS_CSC_LINK secret configured; building unsigned Filmsammlung-Setup.exe."
             unset CSC_LINK CSC_KEY_PASSWORD WIN_CSC_LINK WIN_CSC_KEY_PASSWORD || true
+            if [ "$SIGN_MODE" != "azure-sp" ]; then
+              unset AZURE_CLIENT_SECRET || true
+            fi
           fi
-          npx electron-builder --win nsis --x64 --publish never "-c.extraMetadata.version=${DESKTOP_VERSION}"
 
-      - name: Verify Windows installer and staged WASM integrity
+          node -e '
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+            const ebPkgPath = require.resolve("electron-builder/package.json");
+            const ebPkg = require(ebPkgPath);
+            const ebCli = path.join(path.dirname(ebPkgPath), ebPkg.bin["electron-builder"]);
+
+            const args = [
+              ebCli,
+              "--win", "nsis",
+              "--x64",
+              "--publish", "never",
+              `-c.extraMetadata.version=${process.env.DESKTOP_VERSION}`
+            ];
+
+            const mode = process.env.SIGN_MODE;
+            const tsUrl = process.env.TIMESTAMP_URL;
+            if (mode === "pfx") {
+              args.push("-c.forceCodeSigning=true");
+              args.push(`-c.win.signtoolOptions.rfc3161TimeStampServer=${tsUrl}`);
+            } else if (mode === "azure-sp" || mode === "azure-oidc") {
+              args.push("-c.forceCodeSigning=true");
+              args.push(`-c.win.azureSignOptions.endpoint=${process.env.AZURE_TS_ENDPOINT}`);
+              args.push(`-c.win.azureSignOptions.codeSigningAccountName=${process.env.AZURE_TS_ACCOUNT_NAME}`);
+              args.push(`-c.win.azureSignOptions.certificateProfileName=${process.env.AZURE_TS_CERT_PROFILE}`);
+              args.push(`-c.win.azureSignOptions.publisherName=${process.env.AZURE_TS_PUBLISHER_NAME}`);
+              args.push(`-c.win.azureSignOptions.TimestampRfc3161=${tsUrl}`);
+              args.push("-c.win.azureSignOptions.TimestampDigest=SHA256");
+            }
+
+            execFileSync(process.execPath, args, { stdio: "inherit" });
+          '
+
+      - name: Clean up temporary Windows signing certificate
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/win-signing-cert.pfx"
+
+      - name: Verify Windows installer, code signatures & staged WASM integrity
         working-directory: desktop/windows
+        env:
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          DESKTOP_VERSION: ${{ steps.version.outputs.desktop_version }}
         run: |
           set -euo pipefail
+          APP_EXE_PATH="dist/win-unpacked/Filmsammlung.exe"
           INSTALLER_PATH="dist/Filmsammlung-Setup.exe"
+          test -s "$APP_EXE_PATH"
           test -s "$INSTALLER_PATH"
-          MAGIC="$(node -e "const fs=require('fs'); const b=fs.readFileSync(process.argv[1]); process.stdout.write(b.subarray(0,2).toString('hex'));" "$INSTALLER_PATH")"
-          test "$MAGIC" = "4d5a"
+
+          for PE in "$APP_EXE_PATH" "$INSTALLER_PATH"; do
+            MAGIC="$(node -e "const fs=require('fs'); const b=fs.readFileSync(process.argv[1]); process.stdout.write(b.subarray(0,2).toString('hex'));" "$PE")"
+            test "$MAGIC" = "4d5a"
+          done
+
+          if [ "$SIGN_MODE" != "unsigned" ]; then
+            pwsh -NoLogo -NoProfile -NonInteractive -Command '
+              $ErrorActionPreference = "Stop"
+              $mode = $env:SIGN_MODE
+              $targets = @("dist/win-unpacked/Filmsammlung.exe", "dist/Filmsammlung-Setup.exe")
+              foreach ($target in $targets) {
+                $sig = Get-AuthenticodeSignature -FilePath $target
+                $signerSubj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "none" }
+                $tsSubj = if ($sig.TimeStamperCertificate) { $sig.TimeStamperCertificate.Subject } else { "none" }
+                Write-Host ("Authenticode check [{0}]: Status={1}, Signer={2}, Timestamp={3}" -f $target, $sig.Status, $signerSubj, $tsSubj)
+                if (-not $sig.SignerCertificate) {
+                  throw "Missing Authenticode signer certificate on $target"
+                }
+                if ($sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch") {
+                  throw "Authenticode signature failed on ${target}: $($sig.Status)"
+                }
+                if (-not $sig.TimeStamperCertificate) {
+                  throw "Missing RFC 3161 timestamp counter-signature on $target"
+                }
+                if ($mode -like "azure-*" -and $sig.Status -ne "Valid") {
+                  throw "Azure Trusted Signing signature status must be Valid on ${target}, got $($sig.Status)"
+                }
+                if ($sig.Status -ne "Valid") {
+                  Write-Warning "Authenticode signature and timestamp present on $target, but trust chain status is $($sig.Status) (self-signed or untrusted root)."
+                }
+              }
+            '
+          fi
+
           WASM_SHA="$(sha256sum web-dist/js/vendor/zxing_reader.wasm | awk '{print $1}')"
           test "$WASM_SHA" = "98354cd653ca45dd875673c34ab4b0e995672f3eda758d6ab79a1ed8b77811f1"
+
           cp "$INSTALLER_PATH" "../../Filmsammlung-Setup.exe"
-          ls -lh "../../Filmsammlung-Setup.exe"
+          EXE_SHA256="$(sha256sum ../../Filmsammlung-Setup.exe | awk '{print $1}')"
+          printf '%s  Filmsammlung-Setup.exe\n' "$EXE_SHA256" > ../../Filmsammlung-Setup.exe.sha256
+          ls -lh "../../Filmsammlung-Setup.exe" "../../Filmsammlung-Setup.exe.sha256"
+          cat "../../Filmsammlung-Setup.exe.sha256"
+
+          {
+            echo "### Windows Installer Build Summary"
+            echo "- Version: \`${DESKTOP_VERSION}\`"
+            echo "- Signing mode: \`${SIGN_MODE}\`"
+            echo "- Installer SHA-256 (\`Filmsammlung-Setup.exe.sha256\`): \`${EXE_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Filmsammlung-windows-installer
-          path: Filmsammlung-Setup.exe
+          path: |
+            Filmsammlung-Setup.exe
+            Filmsammlung-Setup.exe.sha256
 
       - name: Publish Windows Installer to GitHub Release
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          DESKTOP_VERSION: ${{ steps.version.outputs.desktop_version }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
@@ -104,7 +378,9 @@ jobs:
             TAG="latest"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" Filmsammlung-Setup.exe --clobber
+            gh release upload "$TAG" Filmsammlung-Setup.exe Filmsammlung-Setup.exe.sha256 --clobber
           else
-            gh release create "$TAG" Filmsammlung-Setup.exe --title "Filmsammlung ($TAG)" --notes "Automated Filmsammlung build"
+            EXE_SHA256="$(awk '{print $1}' Filmsammlung-Setup.exe.sha256)"
+            NOTES="Automated Filmsammlung Windows installer build v${DESKTOP_VERSION} (signing: ${SIGN_MODE}, sha256: ${EXE_SHA256})."
+            gh release create "$TAG" Filmsammlung-Setup.exe Filmsammlung-Setup.exe.sha256 --title "Filmsammlung ($TAG)" --notes "$NOTES"
           fi

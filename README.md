@@ -27,7 +27,7 @@ cd desktop/linux && npm install --no-audit --no-fund && npm run build
 ## CI Workflows
 - **`.github/workflows/android-e2e.yml`:** Runs static parity/syntax checks, JVM unit tests, and builds `app-debug.apk` (runs instrumentation tests if `app/src/androidTest/` is present). Generates an ephemeral debug keystore when none exists.
 - **`.github/workflows/build-apk.yml`:** Builds and signs release `Filmsammlung.apk` (`:app:assembleRelease`) and signed `Filmsammlung-release.aab` (`:app:bundleRelease`) exclusively in `Filmsammlung/Filmsammlung-app` when `UPLOAD_KEYSTORE_BASE64`, `UPLOAD_STORE_PASSWORD`, `UPLOAD_KEY_ALIAS`, and `UPLOAD_KEY_PASSWORD` are configured; skips cleanly instead of publishing unsigned or debug APKs if secrets are missing.
-- **`.github/workflows/build-exe.yml`:** Builds Windows NSIS installer `Filmsammlung-Setup.exe` (x64, unsigned by default or signed only when optional `WINDOWS_CSC_LINK` / `WINDOWS_CSC_KEY_PASSWORD` secrets are configured). See `desktop/windows/README.md`.
+- **`.github/workflows/build-exe.yml`:** Builds Windows NSIS installer `Filmsammlung-Setup.exe` + `Filmsammlung-Setup.exe.sha256` (x64; unsigned by default with SmartScreen/Defender warning, or signed + RFC 3161 timestamped when optional `WINDOWS_CSC_*` PFX secrets or `AZURE_TS_*` / `AZURE_*` Azure Trusted Signing secrets are configured). See `desktop/windows/README.md`.
 - **`.github/workflows/build-appimage.yml`:** Builds x86_64 `Filmsammlung-x86_64.AppImage` and verifies squashfs payload + offline WASM integrity. See `desktop/linux/README.md`.
 
 ## Sideload APK Updates & Same-Keystore Requirement
