@@ -7,6 +7,17 @@ const APP_HOST = 'filmsammlung.local';
 const APP_ORIGIN = `${APP_SCHEME}://${APP_HOST}`;
 const WEB_ROOT = path.join(__dirname, 'web-dist');
 
+// YouTube rejects embedded players (Error 153) when Referer is missing or uses app://filmsammlung.local.
+const YOUTUBE_EMBED_ORIGIN = 'https://filmsammlung.github.io';
+const YOUTUBE_EMBED_REFERER = `${YOUTUBE_EMBED_ORIGIN}/`;
+const YOUTUBE_EMBED_HOSTS = new Set([
+    'www.youtube-nocookie.com',
+    'youtube-nocookie.com',
+    'www.youtube.com',
+    'youtube.com'
+]);
+const YOUTUBE_EMBED_URL_FILTERS = Array.from(YOUTUBE_EMBED_HOSTS, (host) => `https://${host}/*`);
+
 const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'application/javascript; charset=utf-8',
@@ -59,6 +70,53 @@ function resolveSafeWebPath(requestUrl) {
     return candidate;
 }
 
+function findHeaderKey(headers, targetLowerName) {
+    if (!headers || typeof headers !== 'object') return null;
+    return Object.keys(headers).find((k) => k.toLowerCase() === targetLowerName) || null;
+}
+
+function isYouTubeEmbedUrl(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        return u.protocol === 'https:' && YOUTUBE_EMBED_HOSTS.has(u.hostname.toLowerCase());
+    } catch {
+        return false;
+    }
+}
+
+function registerYouTubeRefererBridge() {
+    session.defaultSession.webRequest.onBeforeSendHeaders(
+        { urls: YOUTUBE_EMBED_URL_FILTERS },
+        (details, callback) => {
+            if (!isYouTubeEmbedUrl(details.url)) {
+                callback({ requestHeaders: details.requestHeaders });
+                return;
+            }
+            const requestHeaders = { ...(details.requestHeaders || {}) };
+            const originKey = findHeaderKey(requestHeaders, 'origin');
+            const currentOrigin = originKey ? String(requestHeaders[originKey] || '').trim() : '';
+            const refererKey = findHeaderKey(requestHeaders, 'referer');
+            const currentReferer = refererKey ? String(requestHeaders[refererKey] || '').trim() : '';
+            const initiator = String(details.initiator || '').trim();
+            const isAppInitiated = currentReferer.startsWith(APP_ORIGIN)
+                || (!currentReferer && (initiator === APP_ORIGIN || details.resourceType === 'subFrame'));
+            if (isAppInitiated) {
+                if (refererKey && refererKey !== 'Referer') {
+                    delete requestHeaders[refererKey];
+                }
+                requestHeaders.Referer = YOUTUBE_EMBED_REFERER;
+            }
+            if (currentOrigin === APP_ORIGIN) {
+                if (originKey && originKey !== 'Origin') {
+                    delete requestHeaders[originKey];
+                }
+                requestHeaders.Origin = YOUTUBE_EMBED_ORIGIN;
+            }
+            callback({ requestHeaders });
+        }
+    );
+}
+
 function registerAppProtocol() {
     protocol.handle(APP_SCHEME, async (request) => {
         const filePath = resolveSafeWebPath(request.url);
@@ -75,7 +133,8 @@ function registerAppProtocol() {
             status: 200,
             headers: {
                 'Content-Type': mime,
-                'X-Content-Type-Options': 'nosniff'
+                'X-Content-Type-Options': 'nosniff',
+                'Referrer-Policy': 'strict-origin-when-cross-origin'
             }
         });
     });
@@ -126,6 +185,13 @@ function createMainWindow() {
         }
     });
 
+    win.webContents.on('before-input-event', (event, input) => {
+        if ((input.control || input.meta) && !input.alt && !input.shift && String(input.key || '').toLowerCase() === 'p' && input.type === 'keyDown') {
+            event.preventDefault();
+            win.webContents.executeJavaScript('if (typeof window.print === "function") window.print();').catch(() => {});
+        }
+    });
+
     win.loadURL(`${APP_ORIGIN}/filmsammlung.html`);
 }
 
@@ -134,6 +200,7 @@ app.setName('filmsammlung');
 app.whenReady().then(() => {
     Menu.setApplicationMenu(null);
     registerAppProtocol();
+    registerYouTubeRefererBridge();
 
     session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
         const url = webContents?.getURL() || '';

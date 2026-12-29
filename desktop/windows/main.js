@@ -20,6 +20,19 @@ const TRUSTED_WORKER_ORIGINS = new Set([
 ]);
 const TRUSTED_WORKER_URL_FILTERS = Array.from(TRUSTED_WORKER_ORIGINS, (origin) => `${origin}/*`);
 
+// YouTube rejects embedded players (Error 153: "Video player configuration error") when the
+// Referer header is omitted or uses a custom scheme like app://filmsammlung.local.
+const YOUTUBE_EMBED_ORIGIN = 'https://filmsammlung.github.io';
+const YOUTUBE_EMBED_REFERER = `${YOUTUBE_EMBED_ORIGIN}/`;
+const YOUTUBE_EMBED_HOSTS = new Set([
+    'www.youtube-nocookie.com',
+    'youtube-nocookie.com',
+    'www.youtube.com',
+    'youtube.com'
+]);
+const YOUTUBE_EMBED_URL_FILTERS = Array.from(YOUTUBE_EMBED_HOSTS, (host) => `https://${host}/*`);
+const COMBINED_BEFORE_SEND_FILTERS = [...TRUSTED_WORKER_URL_FILTERS, ...YOUTUBE_EMBED_URL_FILTERS];
+
 const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'application/javascript; charset=utf-8',
@@ -93,33 +106,61 @@ function isTrustedWorkerUrl(rawUrl) {
     }
 }
 
+function isYouTubeEmbedUrl(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        return u.protocol === 'https:' && YOUTUBE_EMBED_HOSTS.has(u.hostname.toLowerCase());
+    } catch {
+        return false;
+    }
+}
+
 function registerWorkerCorsBridge() {
+    // Electron allows only one onBeforeSendHeaders listener per session; merge Worker + YouTube filters here.
     session.defaultSession.webRequest.onBeforeSendHeaders(
-        { urls: TRUSTED_WORKER_URL_FILTERS },
+        { urls: COMBINED_BEFORE_SEND_FILTERS },
         (details, callback) => {
-            if (!isTrustedWorkerUrl(details.url)) {
+            const isWorker = isTrustedWorkerUrl(details.url);
+            const isYouTube = !isWorker && isYouTubeEmbedUrl(details.url);
+            if (!isWorker && !isYouTube) {
                 callback({ requestHeaders: details.requestHeaders });
                 return;
             }
             const requestHeaders = { ...(details.requestHeaders || {}) };
             const originKey = findHeaderKey(requestHeaders, 'origin');
             const currentOrigin = originKey ? String(requestHeaders[originKey] || '').trim() : '';
-            const initiator = String(details.initiator || '').trim();
-
-            if (currentOrigin === APP_ORIGIN || (!currentOrigin && initiator === APP_ORIGIN)) {
-                if (originKey && originKey !== 'Origin') {
-                    delete requestHeaders[originKey];
-                }
-                requestHeaders.Origin = WORKER_CORS_ORIGIN;
-            }
-
             const refererKey = findHeaderKey(requestHeaders, 'referer');
             const currentReferer = refererKey ? String(requestHeaders[refererKey] || '').trim() : '';
-            if (currentReferer.startsWith(APP_ORIGIN)) {
-                if (refererKey && refererKey !== 'Referer') {
-                    delete requestHeaders[refererKey];
+            const initiator = String(details.initiator || '').trim();
+
+            if (isWorker) {
+                if (currentOrigin === APP_ORIGIN || (!currentOrigin && initiator === APP_ORIGIN)) {
+                    if (originKey && originKey !== 'Origin') {
+                        delete requestHeaders[originKey];
+                    }
+                    requestHeaders.Origin = WORKER_CORS_ORIGIN;
                 }
-                requestHeaders.Referer = `${WORKER_CORS_ORIGIN}/`;
+                if (currentReferer.startsWith(APP_ORIGIN)) {
+                    if (refererKey && refererKey !== 'Referer') {
+                        delete requestHeaders[refererKey];
+                    }
+                    requestHeaders.Referer = `${WORKER_CORS_ORIGIN}/`;
+                }
+            } else if (isYouTube) {
+                const isAppInitiated = currentReferer.startsWith(APP_ORIGIN)
+                    || (!currentReferer && (initiator === APP_ORIGIN || details.resourceType === 'subFrame'));
+                if (isAppInitiated) {
+                    if (refererKey && refererKey !== 'Referer') {
+                        delete requestHeaders[refererKey];
+                    }
+                    requestHeaders.Referer = YOUTUBE_EMBED_REFERER;
+                }
+                if (currentOrigin === APP_ORIGIN) {
+                    if (originKey && originKey !== 'Origin') {
+                        delete requestHeaders[originKey];
+                    }
+                    requestHeaders.Origin = YOUTUBE_EMBED_ORIGIN;
+                }
             }
 
             callback({ requestHeaders });
@@ -185,7 +226,8 @@ function registerAppProtocol() {
             status: 200,
             headers: {
                 'Content-Type': mime,
-                'X-Content-Type-Options': 'nosniff'
+                'X-Content-Type-Options': 'nosniff',
+                'Referrer-Policy': 'strict-origin-when-cross-origin'
             }
         });
     });
@@ -274,6 +316,13 @@ function createMainWindow() {
             } else if (isSafeExternalUrl(url)) {
                 shell.openExternal(url);
             }
+        }
+    });
+
+    win.webContents.on('before-input-event', (event, input) => {
+        if ((input.control || input.meta) && !input.alt && !input.shift && String(input.key || '').toLowerCase() === 'p' && input.type === 'keyDown') {
+            event.preventDefault();
+            win.webContents.executeJavaScript('if (typeof window.print === "function") window.print();').catch(() => {});
         }
     });
 
