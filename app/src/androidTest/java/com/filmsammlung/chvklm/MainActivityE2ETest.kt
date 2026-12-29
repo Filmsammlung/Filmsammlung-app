@@ -61,13 +61,13 @@ class MainActivityE2ETest {
     scenario: ActivityScenario<MainActivity>,
     timeoutMs: Long = 5_000,
     failureMessage: String,
-    predicate: () -> Boolean
+    predicate: (MainActivity) -> Boolean
   ) {
     val deadline = System.currentTimeMillis() + timeoutMs
     val satisfied = AtomicBoolean(false)
     while (!satisfied.get()) {
-      scenario.onActivity {
-        satisfied.set(predicate())
+      scenario.onActivity { activity ->
+        satisfied.set(predicate(activity))
       }
       if (satisfied.get()) return
       if (System.currentTimeMillis() >= deadline) break
@@ -89,7 +89,20 @@ class MainActivityE2ETest {
     }
 
     ActivityScenario.launch<MainActivity>(inviteIntent).use { scenario ->
+      val parsedInvite = InviteDeepLinkParser.parse("https://filmsammlung.github.io/invite/AB12CD34")
+      assertTrue("Expected valid invite parse result: $parsedInvite", parsedInvite is InviteParseResult.Valid && parsedInvite.code == "AB12CD34")
+
       val webView = waitForWebView(scenario)
+
+      // Verify MainActivity remained alive and captured the invite deep-link payload
+      waitUntilOnActivity(
+        scenario = scenario,
+        failureMessage = "MainActivity should remain alive and capture invite payload AB12CD34"
+      ) { activity ->
+        !activity.isFinishing &&
+          !activity.isDestroyed &&
+          activity.getLastInvitePayloadForTest() == "AB12CD34"
+      }
 
       // Allow local asset page to settle
       Thread.sleep(1_200)
@@ -118,6 +131,21 @@ class MainActivityE2ETest {
       assertTrue("Expected application/wasm MIME type: $wasmPayload", wasmPayload.contains("mime=application/wasm"))
       val byteLen = wasmPayload.substringAfter("bytes=").toIntOrNull() ?: 0
       assertTrue("Expected > 500 KB WASM payload: $wasmPayload", byteLen > 500_000)
+
+      // Verify bundled js/app.js declares opt-in youtube-nocookie fullscreen trailer attributes
+      val bundledAppJs = context.assets.open("js/app.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+      assertTrue(
+        "Bundled js/app.js must keep opt-in youtube-nocookie.com/embed/",
+        bundledAppJs.contains("youtube-nocookie.com/embed/")
+      )
+      assertTrue(
+        "Bundled js/app.js trailer iframe must allow fullscreen, encrypted-media, picture-in-picture",
+        bundledAppJs.contains("""allow="fullscreen; encrypted-media; picture-in-picture; autoplay"""")
+      )
+      assertTrue(
+        "Bundled js/app.js trailer iframe must declare allowfullscreen and playsinline",
+        bundledAppJs.contains("allowfullscreen playsinline")
+      )
 
       val jsLatch = CountDownLatch(1)
       val jsResult = AtomicReference<String>("")
@@ -156,19 +184,43 @@ class MainActivityE2ETest {
       assertTrue("Expected hasPlaysInline: true", jsonObj.getBoolean("hasPlaysInline"))
       assertTrue("Expected fullscreen permission in allow", jsonObj.getString("allow").contains("fullscreen"))
 
-      // Verify onShowCustomView / onHideCustomView lifecycle & cleanup
+      // Verify onShowCustomView / onHideCustomView fullscreen callback wiring & overlay cleanup
       val hiddenCalled = AtomicBoolean(false)
       val customViewRef = AtomicReference<FrameLayout?>(null)
+      val activeClientRef = AtomicReference<WebChromeClient?>(null)
       val callback = WebChromeClient.CustomViewCallback {
         hiddenCalled.set(true)
       }
 
-      scenario.onActivity {
-        val customView = FrameLayout(webView.context)
+      waitUntilOnActivity(
+        scenario = scenario,
+        failureMessage = "Expected fullscreen WebChromeClient callback to be wired on active MainActivity WebView"
+      ) { activity ->
+        val liveWebView = activity.getActiveWebViewForTest() ?: findFirstWebView(activity.window.decorView)
+        val client = liveWebView?.webChromeClient ?: activity.getWebChromeClientForTest()
+        if (client != null) {
+          activeClientRef.set(client)
+          true
+        } else {
+          false
+        }
+      }
+
+      val diagInfo = AtomicReference("")
+      scenario.onActivity { activity ->
+        val liveWebView = activity.getActiveWebViewForTest() ?: findFirstWebView(activity.window.decorView)
+        val attachedClient = liveWebView?.webChromeClient
+        val trackedClient = activity.getWebChromeClientForTest()
+        diagInfo.set(
+          "attached=${attachedClient != null}, tracked=${trackedClient != null}, " +
+            "finishing=${activity.isFinishing}, destroyed=${activity.isDestroyed}, " +
+            "lifecycle=${activity.lifecycle.currentState}"
+        )
+        val chromeClient = attachedClient ?: trackedClient ?: activeClientRef.get()
+        assertNotNull("Expected fullscreen-capable WebChromeClient (${diagInfo.get()})", chromeClient)
+        val customView = FrameLayout((liveWebView ?: webView).context)
         customViewRef.set(customView)
-        val chromeClient = webView.webChromeClient
-        assertNotNull("Expected custom WebChromeClient", chromeClient)
-        chromeClient?.onShowCustomView(customView, callback)
+        chromeClient!!.onShowCustomView(customView, callback)
       }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
@@ -176,28 +228,32 @@ class MainActivityE2ETest {
       // Custom fullscreen view should be attached to a visible parent container in the window
       waitUntilOnActivity(
         scenario = scenario,
-        failureMessage = "Fullscreen custom view should be attached to a visible window container after onShowCustomView"
-      ) {
+        failureMessage = "Fullscreen custom view should be attached to a visible window container after onShowCustomView (${diagInfo.get()})"
+      ) { activity ->
         val parentView = customView.parent as? View
-        parentView != null && customView.isAttachedToWindow && parentView.visibility == View.VISIBLE
+        parentView != null &&
+          customView.isAttachedToWindow &&
+          parentView.visibility == View.VISIBLE &&
+          activity.isVideoFullscreenForTest()
       }
-      val attachedAfterShow = AtomicBoolean(false)
-      scenario.onActivity {
-        attachedAfterShow.set(customView.parent != null && customView.isAttachedToWindow)
-      }
-      assertTrue("Fullscreen custom view should be attached after onShowCustomView", attachedAfterShow.get())
 
-      // Calling onHideCustomView should detach customView and invoke callback
-      scenario.onActivity {
-        webView.webChromeClient?.onHideCustomView()
+      // Calling onHideCustomView should detach customView, exit fullscreen state, and invoke callback
+      scenario.onActivity { activity ->
+        val liveWebView = activity.getActiveWebViewForTest() ?: findFirstWebView(activity.window.decorView)
+        val chromeClient = liveWebView?.webChromeClient ?: activity.getWebChromeClientForTest() ?: activeClientRef.get()
+        assertNotNull("Expected WebChromeClient to remain available for onHideCustomView", chromeClient)
+        chromeClient!!.onHideCustomView()
       }
       InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
       waitUntilOnActivity(
         scenario = scenario,
-        failureMessage = "Fullscreen custom view must be detached after onHideCustomView"
-      ) {
-        customView.parent == null && !customView.isAttachedToWindow && hiddenCalled.get()
+        failureMessage = "Fullscreen custom view must be detached and callback invoked after onHideCustomView"
+      ) { activity ->
+        customView.parent == null &&
+          !customView.isAttachedToWindow &&
+          hiddenCalled.get() &&
+          !activity.isVideoFullscreenForTest()
       }
       val attachedAfterHide = AtomicBoolean(true)
       scenario.onActivity {

@@ -46,6 +46,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.Keep
+import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -57,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
@@ -79,6 +81,9 @@ class MainActivity : ComponentActivity() {
   private var pendingInvitePayload by mutableStateOf<String?>(null)
   private var lastHandledIntentUri: String? = null
   private var activeWebView: WebView? = null
+  private var activeWebChromeClient: WebChromeClient? = null
+  private var lastInvitePayloadForTest: String? = null
+  private var isFullscreenForTest: Boolean = false
   private val apkUpdateManager: ApkUpdateManager by lazy {
     ApkUpdateManager(
       context = applicationContext,
@@ -86,6 +91,18 @@ class MainActivity : ComponentActivity() {
       webViewProvider = { activeWebView }
     )
   }
+
+  @VisibleForTesting
+  internal fun getActiveWebViewForTest(): WebView? = activeWebView
+
+  @VisibleForTesting
+  internal fun getWebChromeClientForTest(): WebChromeClient? = activeWebChromeClient
+
+  @VisibleForTesting
+  internal fun getLastInvitePayloadForTest(): String? = lastInvitePayloadForTest
+
+  @VisibleForTesting
+  internal fun isVideoFullscreenForTest(): Boolean = isFullscreenForTest
 
   private fun extractInvitePayload(intent: Intent?): Pair<String, String>? {
     val rawUri = intent?.dataString?.trim().orEmpty()
@@ -116,6 +133,7 @@ class MainActivity : ComponentActivity() {
     val (intentKey, payload) = extracted
     if (intentKey == lastHandledIntentUri) return
     lastHandledIntentUri = intentKey
+    lastInvitePayloadForTest = payload
     pendingInvitePayload = payload
   }
 
@@ -138,9 +156,13 @@ class MainActivity : ComponentActivity() {
           FilmsammlungWebViewScreen(
             pendingInvitePayload = pendingInvitePayload,
             onInviteDispatched = { pendingInvitePayload = null },
-            onFullscreenChanged = { isVideoFullscreen = it },
+            onFullscreenChanged = {
+              isVideoFullscreen = it
+              isFullscreenForTest = it
+            },
             apkUpdateManager = apkUpdateManager,
-            onWebViewReady = { activeWebView = it }
+            onWebViewReady = { activeWebView = it },
+            onWebChromeClientReady = { activeWebChromeClient = it }
           )
         }
       }
@@ -465,11 +487,15 @@ fun FilmsammlungWebViewScreen(
   onInviteDispatched: () -> Unit = {},
   onFullscreenChanged: (Boolean) -> Unit = {},
   apkUpdateManager: ApkUpdateManager? = null,
-  onWebViewReady: (WebView?) -> Unit = {}
+  onWebViewReady: (WebView?) -> Unit = {},
+  onWebChromeClientReady: (WebChromeClient?) -> Unit = {}
 ) {
   val context = LocalContext.current
   val activity = context as? Activity
   val lifecycleOwner = LocalLifecycleOwner.current
+  val currentOnFullscreenChanged by rememberUpdatedState(onFullscreenChanged)
+  val currentOnWebViewReady by rememberUpdatedState(onWebViewReady)
+  val currentOnWebChromeClientReady by rememberUpdatedState(onWebChromeClientReady)
   var webViewRef by remember { mutableStateOf<WebView?>(null) }
   var isPageLoaded by remember { mutableStateOf(false) }
   var customFullscreenView by remember { mutableStateOf<View?>(null) }
@@ -532,7 +558,7 @@ fun FilmsammlungWebViewScreen(
       savedRequestedOrientation = activity?.requestedOrientation
       customFullscreenView = view
       customFullscreenCallback = callback
-      onFullscreenChanged(true)
+      currentOnFullscreenChanged(true)
 
       if (container != null) {
         attachToFullscreenContainer(view, container)
@@ -578,7 +604,7 @@ fun FilmsammlungWebViewScreen(
         runCatching { activity?.requestedOrientation = orig }
       }
       savedRequestedOrientation = null
-      onFullscreenChanged(false)
+      currentOnFullscreenChanged(false)
 
       if (notifyCallback) {
         runCatching { activeCallback?.onCustomViewHidden() }
@@ -640,8 +666,6 @@ fun FilmsammlungWebViewScreen(
 
     onDispose {
       exitCustomFullscreen(notifyCallback = true)
-      fullscreenContainerHolder.view = null
-      webViewRef?.webChromeClient = null
       runCatching { context.unregisterReceiver(progressReceiver) }
       runCatching { lifecycleOwner.lifecycle.removeObserver(lifecycleObserver) }
     }
@@ -684,6 +708,92 @@ fun FilmsammlungWebViewScreen(
 
   BackHandler(enabled = customFullscreenView == null && webViewRef?.canGoBack() == true) {
     webViewRef?.goBack()
+  }
+
+  val customWebChromeClient = remember(context, activity, filePickerLauncher) {
+    object : WebChromeClient() {
+      override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+        enterCustomFullscreen(view, callback)
+      }
+
+      override fun onHideCustomView() {
+        exitCustomFullscreen(notifyCallback = true)
+      }
+
+      override fun onShowFileChooser(
+        webView: WebView?,
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        fileChooserParams: FileChooserParams?
+      ): Boolean {
+        callbackHolder.pending?.onReceiveValue(null)
+        callbackHolder.pending = filePathCallback
+
+        // ACTION_GET_CONTENT with */* (no EXTRA_MIME_TYPES restriction) ensures .json, .xlsx, .csv, .txt
+        // are visible and selectable in Android file explorers regardless of provider MIME mapping.
+        val getContentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+          addCategory(Intent.CATEGORY_OPENABLE)
+          type = "*/*"
+        }
+        val chooser = Intent.createChooser(getContentIntent, "Datei auswählen")
+        return try {
+          filePickerLauncher.launch(chooser)
+          true
+        } catch (_: Exception) {
+          callbackHolder.pending?.onReceiveValue(null)
+          callbackHolder.pending = null
+          false
+        }
+      }
+
+      override fun onJsAlert(
+        view: WebView?,
+        url: String?,
+        message: String?,
+        result: JsResult?
+      ): Boolean {
+        AlertDialog.Builder(context)
+          .setMessage(message ?: "")
+          .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+          .setOnCancelListener { result?.cancel() }
+          .show()
+        return true
+      }
+
+      override fun onJsConfirm(
+        view: WebView?,
+        url: String?,
+        message: String?,
+        result: JsResult?
+      ): Boolean {
+        AlertDialog.Builder(context)
+          .setMessage(message ?: "")
+          .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+          .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+          .setOnCancelListener { result?.cancel() }
+          .show()
+        return true
+      }
+
+      override fun onJsPrompt(
+        view: WebView?,
+        url: String?,
+        message: String?,
+        defaultValue: String?,
+        result: JsPromptResult?
+      ): Boolean {
+        val input = EditText(context).apply { setText(defaultValue ?: "") }
+        AlertDialog.Builder(context)
+          .setMessage(message ?: "")
+          .setView(input)
+          .setPositiveButton(android.R.string.ok) { _, _ ->
+            result?.confirm(input.text?.toString() ?: "")
+          }
+          .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+          .setOnCancelListener { result?.cancel() }
+          .show()
+        return true
+      }
+    }
   }
 
   Box(modifier = Modifier.fillMaxSize()) {
@@ -861,94 +971,32 @@ fun FilmsammlungWebViewScreen(
           }
         }
 
-        webChromeClient = object : WebChromeClient() {
-          override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-            enterCustomFullscreen(view, callback)
-          }
-
-          override fun onHideCustomView() {
-            exitCustomFullscreen(notifyCallback = true)
-          }
-
-          override fun onShowFileChooser(
-            webView: WebView?,
-            filePathCallback: ValueCallback<Array<Uri>>?,
-            fileChooserParams: FileChooserParams?
-          ): Boolean {
-            callbackHolder.pending?.onReceiveValue(null)
-            callbackHolder.pending = filePathCallback
-
-            // ACTION_GET_CONTENT with */* (no EXTRA_MIME_TYPES restriction) ensures .json, .xlsx, .csv, .txt
-            // are visible and selectable in Android file explorers regardless of provider MIME mapping.
-            val getContentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-              addCategory(Intent.CATEGORY_OPENABLE)
-              type = "*/*"
-            }
-            val chooser = Intent.createChooser(getContentIntent, "Datei auswählen")
-            return try {
-              filePickerLauncher.launch(chooser)
-              true
-            } catch (_: Exception) {
-              callbackHolder.pending?.onReceiveValue(null)
-              callbackHolder.pending = null
-              false
-            }
-          }
-
-          override fun onJsAlert(
-            view: WebView?,
-            url: String?,
-            message: String?,
-            result: JsResult?
-          ): Boolean {
-            AlertDialog.Builder(ctx)
-              .setMessage(message ?: "")
-              .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
-              .setOnCancelListener { result?.cancel() }
-              .show()
-            return true
-          }
-
-          override fun onJsConfirm(
-            view: WebView?,
-            url: String?,
-            message: String?,
-            result: JsResult?
-          ): Boolean {
-            AlertDialog.Builder(ctx)
-              .setMessage(message ?: "")
-              .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
-              .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
-              .setOnCancelListener { result?.cancel() }
-              .show()
-            return true
-          }
-
-          override fun onJsPrompt(
-            view: WebView?,
-            url: String?,
-            message: String?,
-            defaultValue: String?,
-            result: JsPromptResult?
-          ): Boolean {
-            val input = EditText(ctx).apply { setText(defaultValue ?: "") }
-            AlertDialog.Builder(ctx)
-              .setMessage(message ?: "")
-              .setView(input)
-              .setPositiveButton(android.R.string.ok) { _, _ ->
-                result?.confirm(input.text?.toString() ?: "")
-              }
-              .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
-              .setOnCancelListener { result?.cancel() }
-              .show()
-            return true
-          }
-        }
+        webChromeClient = customWebChromeClient
 
         loadUrl("$LOCAL_ORIGIN/filmsammlung.html")
         webViewRef = this
-        onWebViewReady(this)
+        currentOnWebViewReady(this)
+        currentOnWebChromeClientReady(customWebChromeClient)
       }
+    },
+    update = { view ->
+      if (view.webChromeClient !== customWebChromeClient) {
+        view.webChromeClient = customWebChromeClient
+      }
+      if (webViewRef !== view) {
+        webViewRef = view
+      }
+      currentOnWebViewReady(view)
+      currentOnWebChromeClientReady(customWebChromeClient)
+    },
+    onRelease = { view ->
+      exitCustomFullscreen(notifyCallback = true)
+      view.webChromeClient = null
+      if (webViewRef === view) {
+        webViewRef = null
+      }
+      currentOnWebChromeClientReady(null)
+      currentOnWebViewReady(null)
     }
   )
 
@@ -983,6 +1031,11 @@ fun FilmsammlungWebViewScreen(
         container.isFocusable = false
         container.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         container.visibility = View.GONE
+      }
+    },
+    onRelease = { container ->
+      if (fullscreenContainerHolder.view === container) {
+        fullscreenContainerHolder.view = null
       }
     }
   )

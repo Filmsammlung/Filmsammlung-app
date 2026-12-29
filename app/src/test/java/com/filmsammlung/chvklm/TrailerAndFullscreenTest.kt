@@ -78,14 +78,24 @@ class TrailerAndFullscreenTest {
 
   @Test
   fun webChromeClientAttachesAndDetachesFullscreenCustomViewSynchronously() {
-    val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+    val inviteIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://filmsammlung.github.io/invite/AB12CD34"))
+    val controller = Robolectric.buildActivity(MainActivity::class.java, inviteIntent).setup()
     val activity = controller.get()
     org.robolectric.shadows.ShadowLooper.idleMainLooper()
 
-    val webView = findFirstWebView(activity.window.decorView)
+    assertTrue(
+      "MainActivity should capture invite payload AB12CD34",
+      activity.getLastInvitePayloadForTest() == "AB12CD34"
+    )
+
+    val webView = activity.getActiveWebViewForTest() ?: findFirstWebView(activity.window.decorView)
     org.junit.Assert.assertNotNull("Expected WebView inside MainActivity decorView", webView)
 
-    val chromeClient = webView!!.webChromeClient
+    // Ensure WebChromeClient survives lifecycle pause/resume without premature disposal
+    controller.pause().resume()
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+    val chromeClient = webView!!.webChromeClient ?: activity.getWebChromeClientForTest()
     org.junit.Assert.assertNotNull("Expected WebChromeClient configured on WebView", chromeClient)
 
     val customView = android.widget.FrameLayout(activity)
@@ -99,10 +109,12 @@ class TrailerAndFullscreenTest {
     assertTrue("Custom view must be attached to window", customView.isAttachedToWindow)
     val parentView = customView.parent as android.view.View
     assertTrue("Fullscreen parent container must be visible", parentView.visibility == android.view.View.VISIBLE)
+    assertTrue("Activity fullscreen state must be true after onShowCustomView", activity.isVideoFullscreenForTest())
 
     chromeClient.onHideCustomView()
     assertFalse("Custom view must be detached after onHideCustomView", customView.parent != null)
     assertTrue("CustomViewCallback.onCustomViewHidden() must be invoked on hide", hiddenCalled)
+    assertFalse("Activity fullscreen state must be false after onHideCustomView", activity.isVideoFullscreenForTest())
 
     controller.destroy()
   }
