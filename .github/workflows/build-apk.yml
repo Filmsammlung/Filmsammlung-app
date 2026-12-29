@@ -37,48 +37,163 @@ jobs:
   build-apk:
     needs: resolve-version
     runs-on: ubuntu-latest
+    env:
+      EXPECTED_SIGNING_CERT_SHA256: "F6:FD:E9:8D:FF:3E:0D:AF:B6:50:3C:BD:34:C2:0A:9E:08:2D:25:61:8C:A0:4A:63:DE:32:03:D0:4D:AA:C1:08"
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Check release signing secrets
+        id: check_secrets
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          UPLOAD_STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+        run: |
+          MISSING=""
+          [ -z "$UPLOAD_KEYSTORE_BASE64" ] && MISSING="$MISSING UPLOAD_KEYSTORE_BASE64"
+          [ -z "$UPLOAD_STORE_PASSWORD" ] && MISSING="$MISSING UPLOAD_STORE_PASSWORD"
+          [ -z "$UPLOAD_KEY_PASSWORD" ] && MISSING="$MISSING UPLOAD_KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release signing secrets missing ($MISSING). Skipping signed release APK build and publication (refusing to publish an unsigned or debug APK as Filmsammlung.apk)."
+            {
+              echo "### Signed Release APK Skipped"
+              echo "Missing required repository secret(s) in \`Filmsammlung/Filmsammlung-app\`: \`${MISSING# }\`."
+              echo "Configure \`UPLOAD_KEYSTORE_BASE64\`, \`UPLOAD_STORE_PASSWORD\`, \`UPLOAD_KEY_ALIAS\`, and \`UPLOAD_KEY_PASSWORD\` under **Settings -> Secrets and variables -> Actions**."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up JDK 21
+        if: steps.check_secrets.outputs.ready == 'true'
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Gradle
+        if: steps.check_secrets.outputs.ready == 'true'
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           cache-disabled: false
 
-      - name: Restore or generate debug keystore
+      - name: Decode release upload keystore
+        if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          UPLOAD_STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, os, re, sys
+
+          raw = os.environ.get("UPLOAD_KEYSTORE_BASE64", "")
+          lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("-----")]
+          cleaned = re.sub(r"\s+", "", "".join(lines))
+          if not cleaned:
+              print("::error::UPLOAD_KEYSTORE_BASE64 is empty after trimming whitespace.")
+              sys.exit(1)
+
+          pad = (-len(cleaned)) % 4
+          if pad:
+              cleaned += "=" * pad
+
+          decoded = None
+          for fn in (
+              lambda s: base64.b64decode(s, validate=True),
+              lambda s: base64.b64decode(s.replace("-", "+").replace("_", "/"), validate=True),
+          ):
+              try:
+                  candidate = fn(cleaned)
+                  if candidate:
+                      decoded = candidate
+                      break
+              except Exception:
+                  pass
+
+          if not decoded:
+              print(f"::error::UPLOAD_KEYSTORE_BASE64 is not valid base64 (length={len(cleaned)}). Re-encode your .jks file with: base64 -w 0 my-upload-key.jks")
+              sys.exit(1)
+
+          with open("my-upload-key.jks", "wb") as f:
+              f.write(decoded)
+          print(f"Decoded my-upload-key.jks ({len(decoded)} bytes).")
+          PY
+          if ! keytool -list -keystore my-upload-key.jks -storepass "$UPLOAD_STORE_PASSWORD" >/dev/null 2>&1; then
+            echo "::error::Failed to open decoded keystore with UPLOAD_STORE_PASSWORD."
+            exit 1
+          fi
+          ALIAS=$(printf '%s' "${UPLOAD_KEY_ALIAS:-upload}" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          KEYPASS="${UPLOAD_KEY_PASSWORD:-$UPLOAD_STORE_PASSWORD}"
+          if [ -n "$ALIAS" ] && [ "${ALIAS,,}" != "upload" ]; then
+            if keytool -list -keystore my-upload-key.jks -storepass "$UPLOAD_STORE_PASSWORD" -alias "$ALIAS" >/dev/null 2>&1; then
+              if keytool -list -keystore my-upload-key.jks -storepass "$UPLOAD_STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+                echo "Temporary keystore already contains an 'upload' entry; replacing it with '$ALIAS'."
+                keytool -delete \
+                  -keystore my-upload-key.jks \
+                  -storepass "$UPLOAD_STORE_PASSWORD" \
+                  -alias upload
+              fi
+              keytool -changealias \
+                -keystore my-upload-key.jks \
+                -storepass "$UPLOAD_STORE_PASSWORD" \
+                -keypass "$KEYPASS" \
+                -alias "$ALIAS" \
+                -destalias upload
+            elif keytool -list -keystore my-upload-key.jks -storepass "$UPLOAD_STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+              echo "::warning::Alias '$ALIAS' not found in keystore; keeping existing 'upload' alias."
             else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+              echo "::error::Neither alias '$ALIAS' nor 'upload' exists in my-upload-key.jks."
+              exit 1
             fi
           fi
+          KEYSTORE_SHA256=$(LC_ALL=C keytool -list -v -keystore my-upload-key.jks -storepass "$UPLOAD_STORE_PASSWORD" -alias upload | awk '/SHA256:/{print $2; exit}' | tr 'a-f' 'A-F')
+          if [ -z "$KEYSTORE_SHA256" ]; then
+            echo "::error::Could not read SHA-256 certificate fingerprint for alias 'upload' in my-upload-key.jks."
+            exit 1
+          fi
+          echo "Decoded keystore alias 'upload' SHA-256: $KEYSTORE_SHA256"
+          EXP_NORM=$(printf '%s' "$EXPECTED_SIGNING_CERT_SHA256" | tr -d ':' | tr 'a-f' 'A-F')
+          ACT_NORM=$(printf '%s' "$KEYSTORE_SHA256" | tr -d ':' | tr 'a-f' 'A-F')
+          if [ "$ACT_NORM" != "$EXP_NORM" ]; then
+            echo "::error::Keystore certificate SHA-256 ($KEYSTORE_SHA256) does not match expected installed fingerprint ($EXPECTED_SIGNING_CERT_SHA256)."
+            exit 1
+          fi
 
-      - name: Build Debug APK
+      - name: Build Signed Release APK
+        if: steps.check_secrets.outputs.ready == 'true'
         env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
           VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
           VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
           TAG: ${{ needs.resolve-version.outputs.release_tag }}
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew :app:assembleDebug -PAPP_VERSION_CODE="$VERSION_CODE" -PAPP_VERSION_NAME="$VERSION_NAME"
-          cp app/build/outputs/apk/debug/app-debug.apk Filmsammlung.apk
+          ./gradlew :app:assembleRelease -PAPP_VERSION_CODE="$VERSION_CODE" -PAPP_VERSION_NAME="$VERSION_NAME"
+          cp app/build/outputs/apk/release/app-release.apk Filmsammlung.apk
+
+          APKSIGNER="$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under Android SDK build-tools."
+            exit 1
+          fi
+          SIGNER_OUT="$(LC_ALL=C "$APKSIGNER" verify --print-certs Filmsammlung.apk)"
+          echo "$SIGNER_OUT"
+          APK_CERT_HEX="$(printf '%s\n' "$SIGNER_OUT" | awk '/certificate SHA-256 digest:/{print $NF; exit}' | tr -d ':' | tr 'a-f' 'A-F')"
+          EXP_NORM="$(printf '%s' "$EXPECTED_SIGNING_CERT_SHA256" | tr -d ':' | tr 'a-f' 'A-F')"
+          if [ -z "$APK_CERT_HEX" ] || [ "$APK_CERT_HEX" != "$EXP_NORM" ]; then
+            echo "::error::Signed APK certificate SHA-256 ($APK_CERT_HEX) does not match expected fingerprint ($EXP_NORM)."
+            exit 1
+          fi
+
           SHA256=$(sha256sum Filmsammlung.apk | awk '{print $1}')
           SIZE_BYTES=$(stat -c%s Filmsammlung.apk)
           printf '%s  Filmsammlung.apk\n' "$SHA256" > Filmsammlung.apk.sha256
@@ -94,14 +209,19 @@ jobs:
               "apkUrl": f"https://github.com/Filmsammlung/Filmsammlung-app/releases/download/{tag}/Filmsammlung.apk",
               "sha256": os.environ["SHA256"].lower(),
               "sizeBytes": int(os.environ["SIZE_BYTES"]),
-              "releaseNotes": f"Filmsammlung Android APK v{os.environ['VERSION_NAME']} ({tag})"
+              "releaseNotes": f"Filmsammlung Android signed release APK v{os.environ['VERSION_NAME']} ({tag})"
           }
           with open("filmsammlung-update.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
               f.write("\n")
           PY
 
+      - name: Clean up release keystore
+        if: always()
+        run: rm -f my-upload-key.jks
+
       - name: Upload APK Artifact
+        if: steps.check_secrets.outputs.ready == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Filmsammlung-apk
@@ -111,14 +231,16 @@ jobs:
             filmsammlung-update.json
 
       - name: Publish APK to GitHub Release
+        if: steps.check_secrets.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
           VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
           TAG: ${{ needs.resolve-version.outputs.release_tag }}
         run: |
+          set -euo pipefail
           SHA256=$(awk '{print $1}' Filmsammlung.apk.sha256)
-          NOTES="Automated Android APK build v${VERSION_NAME} (versionCode: ${VERSION_CODE}, sha256: ${SHA256}). Sign with the same keystore to preserve local data on in-place updates."
+          NOTES="Automated signed release Android APK build v${VERSION_NAME} (versionCode: ${VERSION_CODE}, sha256: ${SHA256}). Signed with certificate SHA-256 ${EXPECTED_SIGNING_CERT_SHA256} for seamless in-place updates."
           TITLE="Filmsammlung v${VERSION_NAME}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" Filmsammlung.apk Filmsammlung.apk.sha256 filmsammlung-update.json --clobber
